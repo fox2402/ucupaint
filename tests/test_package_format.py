@@ -1,0 +1,275 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+import zipfile
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import package_format as pf
+
+
+class TestSemverAndCompatibility(unittest.TestCase):
+    def test_parse_semver_valid(self):
+        self.assertEqual(pf.parse_semver("1.0.0"), (1, 0, 0))
+        self.assertEqual(pf.parse_semver("1.4.12"), (1, 4, 12))
+        self.assertEqual(pf.parse_semver("2.0.0-alpha.1"), (2, 0, 0))
+
+    def test_parse_semver_invalid(self):
+        for bad in ("", "1.0", "v1.0.0", "abc", None):
+            with self.assertRaises(ValueError):
+                pf.parse_semver(bad)
+
+    def test_format_compatibility(self):
+        self.assertTrue(pf.is_format_compatible("1.0.0"))
+        self.assertTrue(pf.is_format_compatible("1.9.3"))
+        self.assertFalse(pf.is_format_compatible("2.0.0"))
+        self.assertFalse(pf.is_format_compatible("0.9.0"))
+
+
+class TestArchivePathSafety(unittest.TestCase):
+    def test_valid_paths(self):
+        self.assertEqual(pf.validate_archive_member_path("assets/tex_001.png"), "assets/tex_001.png")
+        self.assertEqual(pf.validate_archive_member_path("assets\\sub\\tex.png"), "assets/sub/tex.png")
+        self.assertEqual(pf.validate_archive_member_path("data.json"), "data.json")
+        self.assertEqual(pf.validate_archive_member_path("./assets/a.png"), "assets/a.png")
+
+    def test_rejects_traversal_and_absolute(self):
+        bad_paths = [
+            "",
+            "/",
+            "/etc/passwd",
+            "\\windows\\system32\\cmd.exe",
+            "../secret.txt",
+            "assets/../../escape.png",
+            "assets/../other.png",
+            "C:/Windows/win.ini",
+            "C:relative.txt",
+            "assets/bad\x00name.png",
+            ".",
+        ]
+        for path in bad_paths:
+            with self.assertRaises(ValueError, msg=f"Should reject {path!r}"):
+                pf.validate_archive_member_path(path)
+
+
+class TestPackageZipRoundTrip(unittest.TestCase):
+    def _sample_data(self):
+        return {
+            "channels": [
+                {"name": "Color", "type": "RGB", "special_type": "NONE", "colorspace": "SRGB"},
+                {"name": "Normal", "type": "VECTOR", "special_type": "NORMAL", "colorspace": "LINEAR"},
+            ],
+            "assets": {
+                "tex_001": {
+                    "kind": "image",
+                    "role": "texture",
+                    "files": ["assets/tex_001.bin"],
+                    "is_udim": False,
+                    "colorspace": "sRGB",
+                    "alpha_mode": "STRAIGHT",
+                    "is_float": False,
+                    "size": [4, 4],
+                }
+            },
+            "layers": [
+                {
+                    "name": "Paint Group",
+                    "type": "GROUP",
+                    "enable": True,
+                    "children": [
+                        {
+                            "name": "Future Generator Layer",
+                            "type": "GENERATOR",
+                            "enable": True,
+                            "source": {
+                                "type": "GENERATOR",
+                                "generator_id": "ucup.edge_wear",
+                                "generator_version": "1.0.0",
+                                "inputs": {"Wear": 0.45},
+                            },
+                            "masks": [],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_write_inspect_read_roundtrip(self):
+        manifest = pf.build_manifest(
+            kind=pf.PACKAGE_KIND_LAYER_GROUP,
+            name="Test Pack",
+            ucupaint_version="3.0.2",
+            blender_version="4.2.0",
+            author="Tester",
+            tags=["metal", "wear"],
+            preview="preview.png",
+        )
+        data = self._sample_data()
+        binary_files = {"assets/tex_001.bin": b"\x89PNGfakebytes"}
+        preview = b"preview-bytes"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_path = os.path.join(tmp, "test.ucup")
+            extract_dir = os.path.join(tmp, "extracted")
+            pf.write_package_zip(
+                pkg_path,
+                manifest=manifest,
+                data=data,
+                binary_files=binary_files,
+                preview_bytes=preview,
+            )
+
+            inspected = pf.inspect_package_manifest(pkg_path)
+            self.assertEqual(inspected["name"], "Test Pack")
+            self.assertEqual(inspected["kind"], "layer_group")
+            self.assertEqual(inspected["tags"], ["metal", "wear"])
+
+            read_manifest, read_data, extracted = pf.read_package_zip(
+                pkg_path, extract_assets_dir=extract_dir
+            )
+            self.assertEqual(read_manifest["format_version"], pf.FORMAT_VERSION)
+            self.assertEqual(read_data, data)
+            self.assertIn("assets/tex_001.bin", extracted)
+            with open(extracted["assets/tex_001.bin"], "rb") as fh:
+                self.assertEqual(fh.read(), b"\x89PNGfakebytes")
+            # Preview is intentionally not extracted into assets dir.
+            self.assertNotIn("preview.png", extracted)
+
+    def test_read_rejects_zip_slip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evil_zip = os.path.join(tmp, "evil.ucup")
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps(
+                        {
+                            "format_version": "1.0.0",
+                            "kind": "layer_group",
+                            "name": "Evil",
+                        }
+                    ),
+                )
+                zf.writestr(
+                    "data.json",
+                    json.dumps({"channels": [], "assets": {}, "layers": []}),
+                )
+                zf.writestr("assets/../../escape.txt", "boom")
+
+            with self.assertRaises(ValueError):
+                pf.read_package_zip(evil_zip, extract_assets_dir=os.path.join(tmp, "out"))
+
+    def test_read_rejects_incompatible_major_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_path = os.path.join(tmp, "future.ucup")
+            with zipfile.ZipFile(pkg_path, "w") as zf:
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps(
+                        {
+                            "format_version": "2.0.0",
+                            "kind": "layer_group",
+                            "name": "Future",
+                        }
+                    ),
+                )
+                zf.writestr(
+                    "data.json",
+                    json.dumps({"channels": [], "assets": {}, "layers": []}),
+                )
+
+            with self.assertRaises(ValueError):
+                pf.inspect_package_manifest(pkg_path)
+
+    def test_validate_layer_group_data_errors(self):
+        with self.assertRaises(ValueError):
+            pf.validate_layer_group_data({"channels": [], "assets": {}})
+        with self.assertRaises(ValueError):
+            pf.validate_layer_group_data(
+                {"channels": [{"name": "Color"}], "assets": {}, "layers": []}
+            )
+        with self.assertRaises(ValueError):
+            pf.validate_layer_group_data(
+                {
+                    "channels": [],
+                    "assets": {"bad": {"files": ["../evil.png"]}},
+                    "layers": [],
+                }
+            )
+
+
+class TestLayerTreeConversion(unittest.TestCase):
+    def test_build_and_flatten_nested_groups(self):
+        flat = [
+            (0, -1, {"name": "Top Group", "type": "GROUP"}),
+            (1, 0, {"name": "Sub Group", "type": "GROUP"}),
+            (2, 1, {"name": "Deep Child", "type": "COLOR"}),
+            (3, 0, {"name": "Sibling Child", "type": "NOISE"}),
+            (4, -1, {"name": "Root Layer", "type": "IMAGE"}),
+        ]
+
+        nested = pf.build_layer_tree(flat)
+        self.assertEqual(len(nested), 2)
+        self.assertEqual(nested[0]["name"], "Top Group")
+        self.assertEqual(len(nested[0]["children"]), 2)
+        self.assertEqual(nested[0]["children"][0]["name"], "Sub Group")
+        self.assertEqual(nested[0]["children"][0]["children"][0]["name"], "Deep Child")
+        self.assertEqual(nested[0]["children"][1]["name"], "Sibling Child")
+        self.assertEqual(nested[1]["name"], "Root Layer")
+
+        reflattened = pf.flatten_layer_tree(nested, base_parent_idx=-1)
+        self.assertEqual(
+            [(p, d["name"]) for p, d in reflattened],
+            [
+                (-1, "Top Group"),
+                (0, "Sub Group"),
+                (1, "Deep Child"),
+                (0, "Sibling Child"),
+                (-1, "Root Layer"),
+            ],
+        )
+        for _parent, item in reflattened:
+            self.assertNotIn("children", item)
+
+    def test_orphan_parent_becomes_root(self):
+        flat = [
+            (5, 2, {"name": "Exported Group", "type": "GROUP"}),
+            (6, 5, {"name": "Child", "type": "COLOR"}),
+        ]
+        nested = pf.build_layer_tree(flat)
+        self.assertEqual(len(nested), 1)
+        self.assertEqual(nested[0]["name"], "Exported Group")
+        self.assertEqual(nested[0]["children"][0]["name"], "Child")
+
+
+class TestChannelMatching(unittest.TestCase):
+    def test_exact_case_insensitive_and_special_type(self):
+        exported = [
+            {"name": "Color", "type": "RGB", "special_type": "NONE"},
+            {"name": "roughness", "type": "VALUE", "special_type": "NONE"},
+            {"name": "Bump", "type": "VECTOR", "special_type": "NORMAL"},
+            {"name": "Emission", "type": "RGB", "special_type": "NONE"},
+        ]
+        target = [
+            {"name": "Color", "type": "RGB", "special_type": "NONE"},
+            {"name": "Roughness", "type": "VALUE", "special_type": "NONE"},
+            {"name": "Normal Map", "type": "VECTOR", "special_type": "NORMAL"},
+        ]
+
+        mapping, unmatched = pf.match_channels(exported, target)
+        self.assertEqual(
+            mapping,
+            {
+                "Color": "Color",
+                "roughness": "Roughness",
+                "Bump": "Normal Map",
+            },
+        )
+        self.assertEqual([c["name"] for c in unmatched], ["Emission"])
+
+
+if __name__ == "__main__":
+    unittest.main()
