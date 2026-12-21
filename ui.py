@@ -7362,6 +7362,12 @@ class YLayerListSpecialMenu(bpy.types.Menu):
         col.operator('wm.y_paste_layer', text='Paste Blank Layer(s)', icon='PASTEDOWN').paste_blank = True
 
         col.separator()
+
+        col.operator('wm.y_export_layer_package', text='Export Layer / Group (.ucup)...', icon='EXPORT').export_scope = 'ACTIVE'
+        col.operator('wm.y_export_layer_package', text='Export All Layers (.ucup)...', icon='EXPORT').export_scope = 'ALL'
+        col.operator('wm.y_import_layer_package', text='Import Layer / Group (.ucup)...', icon='IMPORT')
+
+        col.separator()
         col.operator('wm.y_rebake_baked_images', text='Rebake All Baked Images', icon_value=lib.get_icon('bake'))
 
         if is_udim_supported():

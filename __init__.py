@@ -57,6 +57,8 @@ if "bpy" in locals():
     importlib.reload(BakeToLayer)
     importlib.reload(Root)
     importlib.reload(versioning)
+    importlib.reload(package_format)
+    importlib.reload(package_io)
     if 'addon_updater_ops' in locals(): importlib.reload(addon_updater_ops)
     if 'Test' in locals(): importlib.reload(Test)
     if 'psd_io' in locals(): importlib.reload(psd_io)
@@ -71,7 +73,7 @@ else:
     from . import image_ops, modifier_common, Decal, ui, subtree, transition_common, input_outputs, node_arrangements, node_connections, ListItem, BakeInfo, UDIM, ImageAtlas
     from . import channel_common, mask_common, layer_common
     from . import displacement_common, vector_displacement_lib, vector_displacement, bake_common
-    from . import vcol_editor, transition, BakeTarget, MaskModifier, Mask, Modifier, NormalMapModifier, Layer, preview_mode, Bake, BakeToLayer, Root, versioning
+    from . import vcol_editor, transition, BakeTarget, MaskModifier, Mask, Modifier, NormalMapModifier, Layer, preview_mode, Bake, BakeToLayer, Root, versioning, package_format, package_io
     if is_available('.addon_updater_ops'): from . import addon_updater_ops
     if is_available('.Test'): from . import Test
     if is_available('.psd_io'): from . import psd_io
@@ -121,6 +123,7 @@ def register():
     BakeToLayer.register()
     Root.register()
     versioning.register()
+    package_io.register()
     if 'addon_updater_ops' in globals(): addon_updater_ops.register()
     if 'Test' in globals(): Test.register()
 
@@ -156,6 +159,7 @@ def unregister():
     BakeToLayer.unregister()
     Root.unregister()
     versioning.unregister()
+    package_io.unregister()
     if 'addon_updater_ops' in globals(): addon_updater_ops.unregister()
     if 'Test' in globals(): Test.unregister()
 
