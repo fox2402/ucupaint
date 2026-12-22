@@ -34,6 +34,39 @@ PREVIEW_FILENAME = "preview.png"
 ALLOWED_ASSET_PREFIXES = ("assets/", "generators/")
 SPECIAL_CHANNEL_TYPES = {"NORMAL", "HEIGHT", "ALPHA", "VDISP"}
 
+# Bidirectional mapping between Blender 3.x and 4.x Principled BSDF socket names.
+PRINCIPLED_SOCKET_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "Emission Color": ("Emission",),
+    "Emission": ("Emission Color",),
+    "Specular IOR Level": ("Specular",),
+    "Specular": ("Specular IOR Level",),
+    "Subsurface Weight": ("Subsurface",),
+    "Subsurface": ("Subsurface Weight",),
+    "Coat Weight": ("Clearcoat",),
+    "Clearcoat": ("Coat Weight",),
+    "Coat Roughness": ("Clearcoat Roughness",),
+    "Clearcoat Roughness": ("Coat Roughness",),
+    "Coat IOR": ("Clearcoat IOR",),
+    "Clearcoat IOR": ("Coat IOR",),
+    "Coat Normal": ("Clearcoat Normal",),
+    "Clearcoat Normal": ("Coat Normal",),
+    "Sheen Weight": ("Sheen",),
+    "Sheen": ("Sheen Weight",),
+    "Sheen Tint": ("Sheen Tint",),
+    "Transmission Weight": ("Transmission",),
+    "Transmission": ("Transmission Weight",),
+}
+
+
+def resolve_shader_socket_name(socket_name: str, available_names: Any) -> Optional[str]:
+    """Resolve a shader socket name against `available_names`, handling BSDF aliases."""
+    if socket_name in available_names:
+        return socket_name
+    for alias in PRINCIPLED_SOCKET_ALIASES.get(socket_name, ()):
+        if alias in available_names:
+            return alias
+    return None
+
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
@@ -166,6 +199,46 @@ def validate_layer_group_data(data: Any) -> None:
     _validate_layer_list(data["layers"], "layers")
 
 
+def validate_material_data(data: Any) -> None:
+    """Validate a `material` payload dict."""
+    validate_layer_group_data(data)
+
+    if "material" not in data:
+        return
+
+    mat_data = data["material"]
+    if not isinstance(mat_data, dict):
+        raise ValueError("Package data 'material' must be an object")
+
+    for dict_key in ("settings", "yp", "shader", "bake_target_global_settings"):
+        if dict_key in mat_data and not isinstance(mat_data[dict_key], dict):
+            raise ValueError(f"material.{dict_key} must be an object")
+
+    shader = mat_data.get("shader")
+    if isinstance(shader, dict) and "connections" in shader:
+        conns = shader["connections"]
+        if not isinstance(conns, list):
+            raise ValueError("material.shader.connections must be a list")
+        for idx, conn in enumerate(conns):
+            if not isinstance(conn, dict):
+                raise ValueError(f"material.shader.connections[{idx}] must be an object")
+            if not isinstance(conn.get("channel"), str) or not isinstance(conn.get("target"), str):
+                raise ValueError(
+                    f"material.shader.connections[{idx}] must contain string 'channel' and 'target'"
+                )
+
+    if "bake_targets" in mat_data:
+        bts = mat_data["bake_targets"]
+        if not isinstance(bts, list):
+            raise ValueError("material.bake_targets must be a list")
+        for idx, bt in enumerate(bts):
+            if not isinstance(bt, dict):
+                raise ValueError(f"material.bake_targets[{idx}] must be an object")
+            bt_name = bt.get("name")
+            if not isinstance(bt_name, str) or not bt_name.strip():
+                raise ValueError(f"material.bake_targets[{idx}].name must be a non-empty string")
+
+
 def migrate_package_data(manifest: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
     """Run JSON-to-JSON format migrations prior to Blender deserialization.
 
@@ -218,8 +291,10 @@ def write_package_zip(
     validate_manifest(manifest)
     entry_path = validate_archive_member_path(manifest.get("entry", DEFAULT_ENTRY_FILENAME))
 
-    if manifest["kind"] in (PACKAGE_KIND_LAYER_GROUP, PACKAGE_KIND_MATERIAL):
+    if manifest["kind"] == PACKAGE_KIND_LAYER_GROUP:
         validate_layer_group_data(data)
+    elif manifest["kind"] == PACKAGE_KIND_MATERIAL:
+        validate_material_data(data)
 
     parent_dir = os.path.dirname(os.path.abspath(filepath))
     if parent_dir:
@@ -265,6 +340,29 @@ def inspect_package_manifest(filepath: str) -> Dict[str, Any]:
     return manifest
 
 
+def read_package_preview(filepath: str) -> Optional[bytes]:
+    """Read raw preview image bytes from a `.ucup` archive if present."""
+    with zipfile.ZipFile(filepath, mode="r") as zf:
+        try:
+            raw_manifest = zf.read(MANIFEST_FILENAME)
+        except KeyError as exc:
+            raise ValueError(f"Package is missing {MANIFEST_FILENAME!r}") from exc
+
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+        validate_manifest(manifest)
+
+        preview_path = manifest.get("preview")
+        if not preview_path:
+            return None
+        safe_preview = validate_archive_member_path(preview_path)
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            if validate_archive_member_path(info.filename) == safe_preview:
+                return zf.read(info)
+    return None
+
+
 def read_package_zip(
     filepath: str,
     extract_assets_dir: Optional[str] = None,
@@ -297,8 +395,10 @@ def read_package_zip(
         data = json.loads(zf.read(members_by_safe[entry_path]).decode("utf-8"))
         data = migrate_package_data(manifest, data)
 
-        if manifest["kind"] in (PACKAGE_KIND_LAYER_GROUP, PACKAGE_KIND_MATERIAL):
+        if manifest["kind"] == PACKAGE_KIND_LAYER_GROUP:
             validate_layer_group_data(data)
+        elif manifest["kind"] == PACKAGE_KIND_MATERIAL:
+            validate_material_data(data)
 
         if extract_assets_dir is not None:
             abs_root = os.path.realpath(extract_assets_dir)

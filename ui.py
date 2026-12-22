@@ -1205,6 +1205,7 @@ def draw_main_ui(context, layout):
     if not node:
         #layout.label(text="No active " + get_addon_title() + " node!", icon='ERROR')
         layout.operator("wm.y_quick_ypaint_node_setup", icon_value=lib.get_icon('nodetree'))
+        layout.operator("wm.y_import_material_package", text='Import Material (.ucup)...', icon='IMPORT')
 
         return
 
@@ -6548,6 +6549,11 @@ class YPaintSpecialMenu(bpy.types.Menu):
 
         col.separator()
 
+        col.operator('wm.y_export_material_package', text='Export Material (.ucup)...', icon='EXPORT')
+        col.operator('wm.y_import_material_package', text='Import Material (.ucup)...', icon='IMPORT')
+
+        col.separator()
+
         col.label(text='Active Node Tree:', icon_value=lib.get_icon('nodetree'))
         for n in get_list_of_ypaint_nodes(mat):
             if n.name == node.name:
@@ -7915,6 +7921,9 @@ class YMaterialSpecialMenu(bpy.types.Menu):
         col = self.layout.column()
         col.operator('wm.y_select_all_material_polygons', icon='FACESEL')
         col.operator('wm.y_rename_uv_using_the_same_material', icon='GROUP_UVS')
+        col.separator()
+        col.operator('wm.y_export_material_package', text='Export Material (.ucup)...', icon='EXPORT')
+        col.operator('wm.y_import_material_package', text='Import Material (.ucup)...', icon='IMPORT')
 
 class YReplaceChannelOverrideMenu(bpy.types.Menu):
     bl_idname = "NODE_MT_y_replace_channel_override_menu"

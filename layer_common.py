@@ -104,12 +104,14 @@ def add_new_layer(
         enable=True,
         use_designated_idx = False, designated_index = -1, designated_parent_idx = -1,
         add_modifier=False, modifier_type='RGB_CURVE',
+        mat=None,
     ):
 
     yp = group_tree.yp
     ypup = get_user_preferences()
     obj = bpy.context.object
-    mat = obj.active_material
+    if mat is None:
+        mat = obj.active_material if obj else None
 
     # Halt rearrangements and reconnections until all nodes already created
     yp.halt_reconnect = True
@@ -158,7 +160,8 @@ def add_new_layer(
         uv_name = get_default_uv_name()
 
     layer.uv_name = uv_name
-    check_uvmap_on_other_objects_with_same_mat(mat, uv_name)
+    if mat:
+        check_uvmap_on_other_objects_with_same_mat(mat, uv_name)
 
     if segment:
         layer.segment_name = segment.name
@@ -325,8 +328,8 @@ def add_new_layer(
 
         # New vertex color
         elif mask_type in {'VCOL', 'COLOR_ID'}:
-            objs = [obj] if obj.type == 'MESH' else []
-            if mat.users > 1:
+            objs = [obj] if (obj and obj.type == 'MESH') else []
+            if mat and mat.users > 1:
                 for o in get_scene_objects():
                     if o.type != 'MESH': continue
                     if mat.name in o.data.materials and o not in objs:

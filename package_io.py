@@ -1,4 +1,4 @@
-"""Export and import Ucupaint layers and layer groups using `.ucup` packages."""
+"""Export and import Ucupaint layers, layer groups, and materials using `.ucup` packages."""
 
 from __future__ import annotations
 
@@ -9,15 +9,19 @@ import tempfile
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
+import bmesh
 import bpy
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
+from mathutils import Vector
 
 from . import (
+    BakeTarget,
     Decal,
     ListItem,
     MaskModifier,
     NormalMapModifier,
+    Root,
     UDIM,
     channel_common,
     layer_common,
@@ -31,9 +35,11 @@ from .common import (
     check_new_node,
     check_uvmap_on_other_objects_with_same_mat,
     copy_image_pixels,
+    get_active_material,
     get_active_ypaint_node,
     get_addon_title,
     get_channel_source,
+    get_closest_bsdf_backward,
     get_current_blender_version_str,
     get_current_version_str,
     get_default_uv_name,
@@ -44,7 +50,10 @@ from .common import (
     get_list_of_all_children_and_child_ids,
     get_mask_source,
     get_mask_tree,
+    get_material_output,
+    get_mix_color_indices,
     get_mod_tree,
+    get_node_tree_lib,
     get_noncolor_name,
     get_operator_description,
     get_parent_dict,
@@ -53,18 +62,24 @@ from .common import (
     get_tree,
     get_unique_name,
     get_vertex_colors,
+    io_suffix,
     is_bl_newer_than,
     is_mapping_possible,
+    is_valid_bsdf_node,
     load_hemi_props,
     new_vertex_color,
     remove_datablock,
     set_entity_prop_value,
     set_source_vcol_name,
 )
-from .input_outputs import check_all_layer_channel_io_and_nodes, check_start_end_root_ch_nodes
+from .input_outputs import (
+    check_all_channel_ios,
+    check_all_layer_channel_io_and_nodes,
+    check_start_end_root_ch_nodes,
+)
 from .node_arrangements import rearrange_layer_nodes, rearrange_yp_nodes
 from .node_connections import reconnect_layer_nodes, reconnect_yp_nodes
-from .subtree import check_uv_nodes, check_override_layer_channel_nodes
+from .subtree import check_override_layer_channel_nodes, check_uv_nodes, check_yp_linear_nodes
 
 PROCEDURAL_TEXTURE_TYPES = {
     "BRICK",
@@ -149,6 +164,89 @@ _BAKE_RECIPE_SCALAR_PROPS = (
     "image_resolution",
     "use_custom_resolution",
 )
+
+_MATERIAL_SETTINGS_PROPS = (
+    "blend_method",
+    "shadow_method",
+    "surface_render_method",
+    "use_transparent_shadow",
+    "use_backface_culling",
+    "displacement_method",
+    "alpha_threshold",
+    "pass_index",
+    "diffuse_color",
+    "metallic",
+    "roughness",
+)
+
+_YP_MATERIAL_PROPS = (
+    "use_linear_blending",
+    "enable_backface_always_up",
+    "enable_tangent_sign_hacks",
+    "enable_baked_outside",
+    "enable_expandable_subitems",
+    "enable_inline_subitems",
+)
+
+_ROOT_CHANNEL_MATERIAL_PROPS = (
+    "alpha_pair_name",
+    "alpha_combine_to_baked_color",
+    "alpha_blend_mode",
+    "alpha_shadow_mode",
+    "backface_mode",
+    "use_height_as_bump",
+    "use_height_normalize",
+    "enable_parallax",
+    "parallax_num_of_layers",
+    "baked_parallax_num_of_layers",
+    "parallax_rim_hack",
+    "parallax_rim_hack_hardness",
+    "parallax_height_tweak",
+    "parallax_ref_plane",
+    "enable_height_tweak",
+    "height_tweak",
+    "enable_smooth_normal_tweak",
+    "smooth_normal_tweak",
+    "disable_unconnected_warning",
+    "disable_global_baked",
+    "enable_bake_to_vcol",
+    "use_baked_vcol",
+    "bake_to_vcol_alpha",
+    "bake_to_vcol_name",
+)
+
+_BAKE_TARGET_SHARED_PROPS = (
+    "width",
+    "height",
+    "image_resolution",
+    "use_custom_resolution",
+    "samples",
+    "margin",
+    "margin_type",
+    "vcol_data_type",
+    "vcol_domain",
+    "hdr",
+    "interpolation",
+    "ssaa",
+    "aa_level",
+    "fxaa",
+    "denoise",
+    "use_udim",
+    "use_dithering",
+    "dither_intensity",
+    "force_bake_all_polygons",
+    "bake_disabled_layers",
+)
+
+_BAKE_TARGET_GLOBAL_EXTRA_PROPS = (
+    "bake_device",
+    "necessary_only",
+    "use_float_for_normal",
+    "use_float_for_displacement",
+    "use_float_for_vector_displacement",
+)
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def _to_json_value(val: Any) -> Any:
@@ -1318,6 +1416,7 @@ def _apply_override_source(
     override_src_data: Dict[str, Any],
     asset_ctx: AssetImportContext,
     warnings: List[str],
+    modify_active_object: bool = True,
 ) -> None:
     ov_type = override_src_data.get("type", "DEFAULT")
     if ov_type == "GENERATOR":
@@ -1347,11 +1446,12 @@ def _apply_override_source(
         attr_name = override_src_data.get("attribute_name", "")
         ch.override_vcol_name = attr_name
         set_source_vcol_name(ch_source, attr_name)
-        _ensure_vcol_on_active_objects(
-            attr_name,
-            override_src_data.get("data_type", "BYTE_COLOR"),
-            override_src_data.get("domain", "CORNER"),
-        )
+        if modify_active_object:
+            _ensure_vcol_on_active_objects(
+                attr_name,
+                override_src_data.get("data_type", "BYTE_COLOR"),
+                override_src_data.get("domain", "CORNER"),
+            )
     elif ov_type in PROCEDURAL_TEXTURE_TYPES:
         if ov_type == "VORONOI":
             _safe_set_prop(ch, "voronoi_feature", override_src_data.get("voronoi_feature"))
@@ -1365,6 +1465,7 @@ def deserialize_layer_channel(
     ch_data: Dict[str, Any],
     asset_ctx: AssetImportContext,
     warnings: List[str],
+    modify_active_object: bool = True,
 ) -> None:
     tree = get_tree(layer)
 
@@ -1417,7 +1518,15 @@ def deserialize_layer_channel(
     if ch_data.get("override"):
         ov_src = ch_data.get("override_source")
         if ov_src and ov_src.get("type", "DEFAULT") != "DEFAULT":
-            _apply_override_source(layer, ch, root_ch, ov_src, asset_ctx, warnings)
+            _apply_override_source(
+                layer,
+                ch,
+                root_ch,
+                ov_src,
+                asset_ctx,
+                warnings,
+                modify_active_object=modify_active_object,
+            )
         else:
             ch.override = True
             ch.override_type = "DEFAULT"
@@ -1538,17 +1647,23 @@ def _serialize_mapping_block(entity: Any) -> Dict[str, Any]:
     return block
 
 
-def _apply_mapping_block(entity: Any, mapping: Dict[str, Any], default_uv: str) -> None:
+def _apply_mapping_block(
+    entity: Any,
+    mapping: Dict[str, Any],
+    default_uv: str,
+    modify_active_object: bool = True,
+) -> None:
     if not mapping:
         return
     if "texcoord_type" in mapping:
         _safe_set_prop(entity, "texcoord_type", mapping["texcoord_type"])
     uv_name = mapping.get("uv_name") or default_uv
     if uv_name:
-        obj = bpy.context.object if hasattr(bpy.context, "object") else None
-        if obj and obj.type == "MESH" and hasattr(obj.data, "uv_layers"):
-            if uv_name not in obj.data.uv_layers:
-                uv_name = default_uv
+        if modify_active_object:
+            obj = bpy.context.object if hasattr(bpy.context, "object") else None
+            if obj and obj.type == "MESH" and hasattr(obj.data, "uv_layers"):
+                if uv_name not in obj.data.uv_layers:
+                    uv_name = default_uv
         _safe_set_prop(entity, "uv_name", uv_name)
     for k in (
         "projection_blend",
@@ -1600,6 +1715,7 @@ def deserialize_mask(
     default_uv: str,
     warnings: List[str],
     set_new_decal_position: bool = True,
+    modify_active_object: bool = True,
 ) -> Any:
     src_data = mask_data.get("source") or {"type": "NOISE"}
     mask_type = src_data.get("type", "NOISE")
@@ -1617,10 +1733,11 @@ def deserialize_mask(
     mapping = mask_data.get("mapping") or {}
     texcoord_type = mapping.get("texcoord_type", "UV")
     uv_name = mapping.get("uv_name") or default_uv
-    obj = bpy.context.object if hasattr(bpy.context, "object") else None
-    if obj and obj.type == "MESH" and hasattr(obj.data, "uv_layers"):
-        if uv_name not in obj.data.uv_layers:
-            uv_name = default_uv
+    if modify_active_object:
+        obj = bpy.context.object if hasattr(bpy.context, "object") else None
+        if obj and obj.type == "MESH" and hasattr(obj.data, "uv_layers"):
+            if uv_name not in obj.data.uv_layers:
+                uv_name = default_uv
 
     image = None
     vcol_name = ""
@@ -1631,11 +1748,12 @@ def deserialize_mask(
         )
     elif mask_type == "VCOL":
         vcol_name = src_data.get("attribute_name", "")
-        _ensure_vcol_on_active_objects(
-            vcol_name,
-            src_data.get("data_type", "BYTE_COLOR"),
-            src_data.get("domain", "CORNER"),
-        )
+        if modify_active_object:
+            _ensure_vcol_on_active_objects(
+                vcol_name,
+                src_data.get("data_type", "BYTE_COLOR"),
+                src_data.get("domain", "CORNER"),
+            )
 
     mask = mask_common.add_new_mask(
         layer=layer,
@@ -1659,7 +1777,7 @@ def deserialize_mask(
     )
 
     _safe_set_prop(mask, "swizzle_input_mode", mask_data.get("swizzle_input_mode", "RGB"))
-    _apply_mapping_block(mask, mapping, default_uv)
+    _apply_mapping_block(mask, mapping, default_uv, modify_active_object=modify_active_object)
 
     mask_source = get_mask_source(mask)
     if mask_type == "IMAGE" and mask_source:
@@ -1741,18 +1859,721 @@ def serialize_layer(layer: Any, yp: Any, asset_ctx: AssetExportContext) -> Dict[
     return data
 
 
-def _serialize_channel_descriptors(yp: Any) -> List[Dict[str, Any]]:
+def _serialize_channel_descriptors(
+    yp: Any,
+    yp_node: Any = None,
+    include_material_details: bool = False,
+) -> List[Dict[str, Any]]:
     descs: List[Dict[str, Any]] = []
     for ch in yp.channels:
-        descs.append({
+        desc: Dict[str, Any] = {
             "name": ch.name,
             "type": ch.type,
             "special_type": ch.special_type,
             "colorspace": getattr(ch, "colorspace", "LINEAR"),
             "use_clamp": bool(ch.use_clamp),
             "enable_smooth_bump": bool(ch.enable_smooth_bump),
-        })
+        }
+        if include_material_details:
+            for prop_name in _ROOT_CHANNEL_MATERIAL_PROPS:
+                if hasattr(ch, prop_name):
+                    val = _to_json_value(getattr(ch, prop_name))
+                    if val is not None:
+                        desc[prop_name] = val
+            desc["bake_target_name"] = getattr(ch, "bake_target_name", "")
+            desc["modifiers"] = [
+                serialize_ypaint_modifier(m, yp.id_data, ch.type)
+                for m in ch.modifiers
+            ]
+            if yp_node is not None:
+                ch_inp = yp_node.inputs.get(ch.name)
+                if ch_inp is not None and hasattr(ch_inp, "default_value"):
+                    desc["input_default_value"] = _to_json_value(ch_inp.default_value)
+                mid_inp = yp_node.inputs.get(ch.name + io_suffix["MIDLEVEL"])
+                if mid_inp is not None and hasattr(mid_inp, "default_value"):
+                    desc["midlevel_default_value"] = float(mid_inp.default_value)
+                scale_inp = yp_node.inputs.get(ch.name + io_suffix["SCALE"])
+                if scale_inp is not None and hasattr(scale_inp, "default_value"):
+                    desc["scale_default_value"] = float(scale_inp.default_value)
+        descs.append(desc)
     return descs
+
+
+# ---------------------------------------------------------------------------
+# Material Settings, Bake Targets, Shader Wiring & Preview Helpers
+# ---------------------------------------------------------------------------
+
+def _serialize_material_settings(mat: Any) -> Dict[str, Any]:
+    settings: Dict[str, Any] = {}
+    for prop_name in _MATERIAL_SETTINGS_PROPS:
+        if hasattr(mat, prop_name):
+            val = _to_json_value(getattr(mat, prop_name))
+            if val is not None:
+                settings[prop_name] = val
+    return settings
+
+
+def _apply_material_settings(mat: Any, settings: Optional[Dict[str, Any]]) -> None:
+    if not mat or not settings:
+        return
+    for prop_name, val in settings.items():
+        if prop_name in _MATERIAL_SETTINGS_PROPS:
+            _safe_set_prop(mat, prop_name, val)
+
+
+def _serialize_yp_settings(yp: Any) -> Dict[str, Any]:
+    data: Dict[str, Any] = {}
+    for prop_name in _YP_MATERIAL_PROPS:
+        if hasattr(yp, prop_name):
+            val = _to_json_value(getattr(yp, prop_name))
+            if val is not None:
+                data[prop_name] = val
+    return data
+
+
+def _apply_yp_settings(yp: Any, yp_data: Optional[Dict[str, Any]]) -> None:
+    if not yp or not yp_data:
+        return
+    for prop_name, val in yp_data.items():
+        if prop_name in _YP_MATERIAL_PROPS:
+            _safe_set_prop(yp, prop_name, val)
+
+
+def _serialize_bake_target_global_settings(yp: Any) -> Dict[str, Any]:
+    gs = getattr(yp, "bake_target_global_settings", None)
+    if gs is None:
+        return {}
+    data: Dict[str, Any] = {}
+    for prop_name in _BAKE_TARGET_SHARED_PROPS + _BAKE_TARGET_GLOBAL_EXTRA_PROPS:
+        if hasattr(gs, prop_name):
+            val = _to_json_value(getattr(gs, prop_name))
+            if val is not None:
+                data[prop_name] = val
+    if hasattr(gs, "uv_map"):
+        data["uv_map"] = gs.uv_map
+    return data
+
+
+def _deserialize_bake_target_global_settings(
+    yp: Any,
+    settings_data: Optional[Dict[str, Any]],
+    default_uv: str,
+) -> None:
+    gs = getattr(yp, "bake_target_global_settings", None)
+    if gs is None:
+        return
+    if settings_data:
+        for prop_name, val in settings_data.items():
+            if prop_name in _BAKE_TARGET_SHARED_PROPS or prop_name in _BAKE_TARGET_GLOBAL_EXTRA_PROPS:
+                _safe_set_prop(gs, prop_name, val)
+        uv_map = settings_data.get("uv_map") or default_uv
+    else:
+        uv_map = default_uv
+    if uv_map:
+        _safe_set_prop(gs, "uv_map", uv_map)
+
+
+def _serialize_bake_targets(yp: Any) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    for bt in getattr(yp, "bake_targets", ()):
+        entry: Dict[str, Any] = {
+            "name": bt.name,
+            "data_type": getattr(bt, "data_type", "IMAGE"),
+            "height_normalize": bool(getattr(bt, "height_normalize", True)),
+            "normal_includes_height": bool(getattr(bt, "normal_includes_height", True)),
+            "bake_settings": getattr(bt, "bake_settings", "GLOBAL"),
+            "uv_map": getattr(bt, "uv_map", ""),
+        }
+        for prop_name in _BAKE_TARGET_SHARED_PROPS:
+            if hasattr(bt, prop_name):
+                val = _to_json_value(getattr(bt, prop_name))
+                if val is not None:
+                    entry[prop_name] = val
+
+        slots: Dict[str, Dict[str, Any]] = {}
+        for letter in ("r", "g", "b", "a"):
+            btc = getattr(bt, letter, None)
+            if btc is None:
+                continue
+            slots[letter] = {
+                "channel_name": getattr(btc, "channel_name", ""),
+                "subchannel_index": getattr(btc, "subchannel_index", "0"),
+                "default_value": float(getattr(btc, "default_value", 0.0)),
+                "normal_type": getattr(btc, "normal_type", "COMBINED"),
+                "invert_value": bool(getattr(btc, "invert_value", False)),
+            }
+        entry["slots"] = slots
+        result.append(entry)
+    return result
+
+
+def _deserialize_bake_targets(
+    yp: Any,
+    bt_list: Optional[List[Dict[str, Any]]],
+    default_uv: str,
+) -> Dict[str, str]:
+    """Recreate bake targets and return `{exported_name: created_name}`."""
+    bt_map: Dict[str, str] = {}
+    if not bt_list:
+        return bt_map
+
+    for bt_data in bt_list:
+        exp_name = bt_data.get("name", "Bake Target")
+        bt = yp.bake_targets.add()
+        new_name = get_unique_name(exp_name, yp.bake_targets)
+        bt.name = new_name
+        bt.original_name = new_name
+        bt_map[exp_name] = new_name
+
+        _safe_set_prop(bt, "data_type", bt_data.get("data_type", "IMAGE"))
+        _safe_set_prop(bt, "height_normalize", bt_data.get("height_normalize", True))
+        _safe_set_prop(bt, "normal_includes_height", bt_data.get("normal_includes_height", True))
+        _safe_set_prop(bt, "bake_settings", bt_data.get("bake_settings", "GLOBAL"))
+        uv_map = bt_data.get("uv_map") or default_uv
+        if uv_map:
+            _safe_set_prop(bt, "uv_map", uv_map)
+
+        for prop_name in _BAKE_TARGET_SHARED_PROPS:
+            if prop_name in bt_data:
+                _safe_set_prop(bt, prop_name, bt_data[prop_name])
+
+        slots = bt_data.get("slots") or {}
+        for letter in ("r", "g", "b", "a"):
+            slot_data = slots.get(letter)
+            btc = getattr(bt, letter, None)
+            if not slot_data or btc is None:
+                continue
+            _safe_set_prop(btc, "channel_name", slot_data.get("channel_name", ""))
+            _safe_set_prop(btc, "subchannel_index", slot_data.get("subchannel_index", "0"))
+            _safe_set_prop(btc, "default_value", slot_data.get("default_value", 0.0))
+            _safe_set_prop(btc, "normal_type", slot_data.get("normal_type", "COMBINED"))
+            _safe_set_prop(btc, "invert_value", slot_data.get("invert_value", False))
+
+    return bt_map
+
+
+def _is_ao_multiply_node(node: Any) -> bool:
+    if not node:
+        return False
+    if node.type == "MIX" and getattr(node, "data_type", "RGBA") == "RGBA":
+        return getattr(node, "blend_type", "") == "MULTIPLY"
+    if node.type == "MIX_RGB":
+        return getattr(node, "blend_type", "") == "MULTIPLY"
+    return False
+
+
+def _is_alpha_mix_shader(node: Any) -> bool:
+    if not node or node.type != "MIX_SHADER":
+        return False
+    if len(node.inputs) < 2:
+        return False
+    return any(l.from_node.type == "BSDF_TRANSPARENT" for l in node.inputs[1].links)
+
+
+def _serialize_disp_node_props(disp_node: Any) -> Dict[str, Any]:
+    props: Dict[str, Any] = {}
+    if not disp_node:
+        return props
+    if hasattr(disp_node, "space"):
+        props["space"] = disp_node.space
+    mid_inp = disp_node.inputs.get("Midlevel")
+    if mid_inp is not None and not mid_inp.is_linked:
+        props["midlevel"] = float(mid_inp.default_value)
+    scale_inp = disp_node.inputs.get("Scale")
+    if scale_inp is not None and not scale_inp.is_linked:
+        props["scale"] = float(scale_inp.default_value)
+    return props
+
+
+def _serialize_material_shader(mat: Any, yp_node: Any, yp: Any) -> Dict[str, Any]:
+    output = get_material_output(mat)
+    main_bsdf = None
+    if output:
+        main_bsdf = get_closest_bsdf_backward(output, ["BSDF_PRINCIPLED", "BSDF_DIFFUSE", "EMISSION"])
+        if main_bsdf is None:
+            main_bsdf = get_closest_bsdf_backward(output)
+
+    if main_bsdf is not None:
+        node_info = serialize_procedural_node(main_bsdf)
+        shader_data: Dict[str, Any] = {
+            "type": main_bsdf.type,
+            "bl_idname": node_info["bl_idname"],
+            "properties": node_info["properties"],
+            "inputs": node_info["inputs"],
+            "connections": [],
+        }
+    else:
+        shader_data = {
+            "type": "BSDF_PRINCIPLED",
+            "bl_idname": "ShaderNodeBsdfPrincipled",
+            "properties": {},
+            "inputs": {},
+            "connections": [],
+        }
+
+    connections: List[Dict[str, Any]] = shader_data["connections"]
+    handled_ao_channels = set()
+
+    # Build quick lookup from output socket name -> root channel.
+    ch_by_name = {ch.name: ch for ch in yp.channels}
+
+    # Pass 1: detect AO Multiply nodes so color + AO merge into a single structured entry.
+    for ch in yp.channels:
+        outp = yp_node.outputs.get(ch.name)
+        if not outp:
+            continue
+        for link in outp.links:
+            to_node = link.to_node
+            if not _is_ao_multiply_node(to_node):
+                continue
+            mixcol0, mixcol1, mixout = get_mix_color_indices(to_node)
+            if link.to_socket != to_node.inputs[mixcol0]:
+                continue
+            ao_ch_name = ""
+            if to_node.inputs[mixcol1].links:
+                ao_link = to_node.inputs[mixcol1].links[0]
+                if ao_link.from_node == yp_node and ao_link.from_socket.name in ch_by_name:
+                    ao_ch_name = ao_link.from_socket.name
+            for out_link in to_node.outputs[mixout].links:
+                if main_bsdf and out_link.to_node == main_bsdf:
+                    conn: Dict[str, Any] = {
+                        "channel": ch.name,
+                        "target": "SHADER_INPUT",
+                        "socket": out_link.to_socket.name,
+                        "via": "AO_MULTIPLY",
+                        "ao_channel": ao_ch_name,
+                        "ao_factor": float(to_node.inputs[0].default_value),
+                    }
+                    connections.append(conn)
+                    if ao_ch_name:
+                        handled_ao_channels.add(ao_ch_name)
+
+    # Pass 2: record all remaining direct/displacement/alpha/output links.
+    for ch in yp.channels:
+        outp = yp_node.outputs.get(ch.name)
+        if not outp:
+            continue
+        for link in outp.links:
+            to_node = link.to_node
+            to_sock = link.to_socket
+
+            if ch.name in handled_ao_channels and _is_ao_multiply_node(to_node):
+                continue
+
+            if main_bsdf and to_node == main_bsdf:
+                if ch.special_type == "ALPHA" and to_sock.name == "Alpha":
+                    connections.append({"channel": ch.name, "target": "ALPHA"})
+                else:
+                    connections.append({
+                        "channel": ch.name,
+                        "target": "SHADER_INPUT",
+                        "socket": to_sock.name,
+                    })
+            elif _is_alpha_mix_shader(to_node) and to_sock == to_node.inputs[0]:
+                connections.append({"channel": ch.name, "target": "ALPHA"})
+            elif channel_common.is_node_a_displacement(to_node, is_vector_disp=False):
+                disp_conn = {"channel": ch.name, "target": "DISPLACEMENT"}
+                disp_conn.update(_serialize_disp_node_props(to_node))
+                connections.append(disp_conn)
+            elif channel_common.is_node_a_displacement(to_node, is_vector_disp=True):
+                vdisp_conn = {"channel": ch.name, "target": "VECTOR_DISPLACEMENT"}
+                vdisp_conn.update(_serialize_disp_node_props(to_node))
+                connections.append(vdisp_conn)
+            elif output and to_node == output:
+                connections.append({
+                    "channel": ch.name,
+                    "target": "MATERIAL_OUTPUT",
+                    "socket": to_sock.name,
+                })
+
+    return shader_data
+
+
+def _create_main_bsdf_node(nodes: Any, shader_data: Dict[str, Any], warnings: List[str]) -> Any:
+    shader_type = shader_data.get("type", "BSDF_PRINCIPLED")
+    bl_idname = shader_data.get("bl_idname", "")
+
+    if shader_type == "BSDF_PRINCIPLED":
+        if not is_bl_newer_than(2, 79):
+            bsdf = nodes.new("ShaderNodeGroup")
+            bsdf.node_tree = get_node_tree_lib(lib.BL278_BSDF)
+            return bsdf
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        if "Subsurface Radius" in bsdf.inputs:
+            bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.2, 0.1)
+        if "Subsurface Color" in bsdf.inputs:
+            bsdf.inputs["Subsurface Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+        return bsdf
+    if shader_type == "BSDF_DIFFUSE":
+        return nodes.new("ShaderNodeBsdfDiffuse")
+    if shader_type == "EMISSION":
+        return nodes.new("ShaderNodeEmission")
+
+    if bl_idname:
+        try:
+            return nodes.new(bl_idname)
+        except Exception as exc:
+            warnings.append(
+                f"Shader node {bl_idname!r} could not be created ({exc}); falling back to Principled BSDF."
+            )
+    else:
+        warnings.append(
+            f"Unsupported shader type {shader_type!r}; falling back to Principled BSDF."
+        )
+    return nodes.new("ShaderNodeBsdfPrincipled")
+
+
+def _apply_shader_inputs_and_props(bsdf_node: Any, shader_data: Dict[str, Any]) -> None:
+    for pid, val in (shader_data.get("properties") or {}).items():
+        _safe_set_prop(bsdf_node, pid, val)
+
+    available_names = {inp.name for inp in bsdf_node.inputs}
+    for sock_name, val in (shader_data.get("inputs") or {}).items():
+        resolved = package_format.resolve_shader_socket_name(sock_name, available_names)
+        if not resolved:
+            continue
+        inp = bsdf_node.inputs.get(resolved)
+        if inp is None or inp.is_linked or not hasattr(inp, "default_value"):
+            continue
+        if inp.bl_idname in {"NodeSocketVirtual", "NodeSocketShader"}:
+            continue
+        _safe_set_prop(inp, "default_value", val)
+
+
+def _wire_default_shader_connections(mat: Any, yp_node: Any, main_bsdf: Any, yp: Any) -> None:
+    links = mat.node_tree.links
+    available_names = {inp.name for inp in main_bsdf.inputs}
+    color_ch = yp.channels.get("Color")
+    if color_ch and color_ch.name in yp_node.outputs and len(main_bsdf.inputs) > 0:
+        links.new(yp_node.outputs[color_ch.name], main_bsdf.inputs[0])
+
+    for ch in yp.channels:
+        outp = yp_node.outputs.get(ch.name)
+        if not outp:
+            continue
+        if ch.name in ("Metallic", "Roughness", "Normal"):
+            resolved = package_format.resolve_shader_socket_name(ch.name, available_names)
+            if resolved:
+                links.new(outp, main_bsdf.inputs[resolved])
+        elif ch.name == "Emission":
+            resolved = package_format.resolve_shader_socket_name("Emission Color", available_names)
+            if resolved:
+                links.new(outp, main_bsdf.inputs[resolved])
+        elif ch.special_type == "ALPHA":
+            channel_common.do_alpha_setup(mat, yp_node, ch)
+        elif ch.special_type == "HEIGHT" and not ch.use_height_as_bump:
+            channel_common.do_displacement_node_setup(mat, yp_node, ch, is_vector_disp=False)
+        elif ch.special_type == "VDISP":
+            channel_common.do_displacement_node_setup(mat, yp_node, ch, is_vector_disp=True)
+
+
+def _build_material_shader(
+    mat: Any,
+    yp_node: Any,
+    yp: Any,
+    shader_data: Optional[Dict[str, Any]],
+    warnings: List[str],
+) -> Any:
+    shader_data = shader_data or {}
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    main_bsdf = _create_main_bsdf_node(nodes, shader_data, warnings)
+    mat_out = nodes.new(type="ShaderNodeOutputMaterial")
+    mat_out.is_active_output = True
+
+    connections = shader_data.get("connections")
+    has_ao_multiply = isinstance(connections, list) and any(
+        c.get("via") == "AO_MULTIPLY" for c in connections
+    )
+
+    loc = Vector((0.0, 0.0))
+    yp_node.location = loc.copy()
+    loc.x += 200.0
+    if has_ao_multiply:
+        loc.x += 200.0
+    main_bsdf.location = loc.copy()
+    if main_bsdf.type == "BSDF_PRINCIPLED" and is_bl_newer_than(2, 80):
+        loc.x += 270.0
+    else:
+        loc.x += 200.0
+    mat_out.location = loc.copy()
+
+    if len(main_bsdf.outputs) > 0 and len(mat_out.inputs) > 0:
+        links.new(main_bsdf.outputs[0], mat_out.inputs[0])
+
+    _apply_shader_inputs_and_props(main_bsdf, shader_data)
+
+    if not connections:
+        _wire_default_shader_connections(mat, yp_node, main_bsdf, yp)
+        return main_bsdf
+
+    available_bsdf_inputs = {inp.name for inp in main_bsdf.inputs}
+
+    # Wire in dependency order: SHADER_INPUT -> ALPHA -> DISPLACEMENT/VDISP -> MATERIAL_OUTPUT.
+    shader_input_conns = [c for c in connections if c.get("target") == "SHADER_INPUT"]
+    alpha_conns = [c for c in connections if c.get("target") == "ALPHA"]
+    disp_conns = [c for c in connections if c.get("target") in ("DISPLACEMENT", "VECTOR_DISPLACEMENT")]
+    output_conns = [c for c in connections if c.get("target") == "MATERIAL_OUTPUT"]
+
+    for conn in shader_input_conns:
+        ch_name = conn.get("channel", "")
+        outp = yp_node.outputs.get(ch_name)
+        sock_name = conn.get("socket", "")
+        resolved = package_format.resolve_shader_socket_name(sock_name, available_bsdf_inputs)
+        if not outp or not resolved:
+            continue
+        target_inp = main_bsdf.inputs[resolved]
+
+        if conn.get("via") == "AO_MULTIPLY":
+            ao_ch_name = conn.get("ao_channel", "")
+            ao_outp = yp_node.outputs.get(ao_ch_name) if ao_ch_name else None
+            ao_mul = channel_common.create_ao_node(mat, yp_node)
+            ao_mixcol0, ao_mixcol1, ao_mixout = get_mix_color_indices(ao_mul)
+            if "ao_factor" in conn:
+                _safe_set_prop(ao_mul.inputs[0], "default_value", float(conn["ao_factor"]))
+            links.new(outp, ao_mul.inputs[ao_mixcol0])
+            if ao_outp is not None:
+                links.new(ao_outp, ao_mul.inputs[ao_mixcol1])
+            links.new(ao_mul.outputs[ao_mixout], target_inp)
+        else:
+            links.new(outp, target_inp)
+
+    for conn in alpha_conns:
+        ch_name = conn.get("channel", "")
+        ch = yp.channels.get(ch_name)
+        if ch:
+            channel_common.do_alpha_setup(mat, yp_node, ch)
+
+    for conn in disp_conns:
+        ch_name = conn.get("channel", "")
+        ch = yp.channels.get(ch_name)
+        if not ch:
+            continue
+        is_vdisp = conn.get("target") == "VECTOR_DISPLACEMENT"
+        disp_node = channel_common.do_displacement_node_setup(mat, yp_node, ch, is_vector_disp=is_vdisp)
+        if disp_node:
+            if "space" in conn:
+                _safe_set_prop(disp_node, "space", conn["space"])
+            mid_inp = disp_node.inputs.get("Midlevel")
+            if mid_inp is not None and not mid_inp.is_linked and "midlevel" in conn:
+                _safe_set_prop(mid_inp, "default_value", float(conn["midlevel"]))
+            scale_inp = disp_node.inputs.get("Scale")
+            if scale_inp is not None and not scale_inp.is_linked and "scale" in conn:
+                _safe_set_prop(scale_inp, "default_value", float(conn["scale"]))
+
+    for conn in output_conns:
+        ch_name = conn.get("channel", "")
+        outp = yp_node.outputs.get(ch_name)
+        sock_name = conn.get("socket", "")
+        to_sock = mat_out.inputs.get(sock_name)
+        if outp and to_sock:
+            links.new(outp, to_sock)
+
+    return main_bsdf
+
+
+def _aim_object_at(obj: Any, target: Vector) -> None:
+    direction = target - obj.location
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def _save_preview_pixels_to_png(preview: Any) -> Optional[bytes]:
+    w, h = int(preview.image_size[0]), int(preview.image_size[1])
+    if w < 64 or h < 64:
+        return None
+    pixels = preview.image_pixels_float
+    expected_len = w * h * 4
+    if len(pixels) != expected_len:
+        return None
+    # Skip uninitialized / all-zero previews quickly.
+    if not any(pixels[i] > 0.0 for i in range(0, expected_len, 16)):
+        return None
+
+    tmp_img = None
+    tmp_path = None
+    try:
+        tmp_img = bpy.data.images.new("__ucup_preview_tmp__", width=w, height=h, alpha=True)
+        tmp_img.pixels.foreach_set(pixels)
+        fd, tmp_path = tempfile.mkstemp(prefix="ucup_preview_", suffix=".png")
+        os.close(fd)
+        tmp_img.filepath_raw = tmp_path
+        tmp_img.file_format = "PNG"
+        tmp_img.save()
+        with open(tmp_path, "rb") as fh:
+            data = fh.read()
+        if data.startswith(_PNG_MAGIC):
+            return data
+        return None
+    finally:
+        if tmp_img is not None:
+            try:
+                bpy.data.images.remove(tmp_img, do_unlink=True)
+            except Exception:
+                pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def render_material_preview_png(mat: Any, size: int = 256) -> Tuple[Optional[bytes], Optional[str]]:
+    """Return `(png_bytes, warning)` for a material thumbnail."""
+    try:
+        # Fast path: reuse Blender's already-rendered material preview when valid.
+        preview = getattr(mat, "preview", None)
+        if preview is not None:
+            try:
+                fast_bytes = _save_preview_pixels_to_png(preview)
+                if fast_bytes is not None:
+                    return fast_bytes, None
+            except Exception:
+                pass
+
+        # Fallback / headless render path using an isolated temporary scene.
+        preview_scene = None
+        created_objects: List[Any] = []
+        created_meshes: List[Any] = []
+        created_cameras: List[Any] = []
+        created_lights: List[Any] = []
+        created_worlds: List[Any] = []
+        tmp_path = None
+
+        try:
+            preview_scene = bpy.data.scenes.new("__ucup_preview_scene__")
+
+            # Smooth UV sphere with UVs.
+            sphere_mesh = bpy.data.meshes.new("__ucup_preview_sphere_mesh__")
+            created_meshes.append(sphere_mesh)
+            bm = bmesh.new()
+            try:
+                bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=1.0, calc_uvs=True)
+            except TypeError:
+                try:
+                    bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, diameter=1.0, calc_uvs=True)
+                except TypeError:
+                    bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=1.0)
+            for face in bm.faces:
+                face.smooth = True
+            bm.to_mesh(sphere_mesh)
+            bm.free()
+            sphere_mesh.materials.append(mat)
+
+            sphere_obj = bpy.data.objects.new("__ucup_preview_sphere__", sphere_mesh)
+            created_objects.append(sphere_obj)
+            preview_scene.collection.objects.link(sphere_obj)
+
+            origin = Vector((0.0, 0.0, 0.0))
+
+            # Camera.
+            cam_data = bpy.data.cameras.new("__ucup_preview_cam_data__")
+            cam_data.lens = 50.0
+            created_cameras.append(cam_data)
+            cam_obj = bpy.data.objects.new("__ucup_preview_cam__", cam_data)
+            cam_obj.location = Vector((0.0, -3.0, 0.55))
+            _aim_object_at(cam_obj, origin)
+            created_objects.append(cam_obj)
+            preview_scene.collection.objects.link(cam_obj)
+            preview_scene.camera = cam_obj
+
+            # 3-point area lighting.
+            light_specs = (
+                ("key", Vector((3.0, -3.0, 3.5)), 250.0, 2.5, (1.0, 0.98, 0.95)),
+                ("fill", Vector((-3.5, -2.0, 1.5)), 90.0, 3.0, (0.9, 0.95, 1.0)),
+                ("rim", Vector((0.0, 3.5, 2.5)), 160.0, 2.5, (1.0, 1.0, 1.0)),
+            )
+            for label, loc, energy, area_size, color in light_specs:
+                ldata = bpy.data.lights.new(f"__ucup_preview_{label}_data__", type="AREA")
+                ldata.energy = energy
+                ldata.size = area_size
+                ldata.color = color
+                created_lights.append(ldata)
+                lobj = bpy.data.objects.new(f"__ucup_preview_{label}__", ldata)
+                lobj.location = loc
+                _aim_object_at(lobj, origin)
+                created_objects.append(lobj)
+                preview_scene.collection.objects.link(lobj)
+
+            # Dark neutral world.
+            world = bpy.data.worlds.new("__ucup_preview_world__")
+            world.use_nodes = True
+            created_worlds.append(world)
+            if world.node_tree:
+                bg = next((n for n in world.node_tree.nodes if n.type == "BACKGROUND"), None)
+                if bg:
+                    bg.inputs[0].default_value = (0.08, 0.08, 0.08, 1.0)
+                    bg.inputs[1].default_value = 1.0
+            preview_scene.world = world
+
+            # Render settings (prefer CPU Cycles for headless reliability).
+            rd = preview_scene.render
+            if hasattr(preview_scene, "cycles"):
+                rd.engine = "CYCLES"
+                preview_scene.cycles.device = "CPU"
+                preview_scene.cycles.samples = 16
+                if hasattr(preview_scene.cycles, "use_denoising"):
+                    preview_scene.cycles.use_denoising = False
+            elif is_bl_newer_than(4, 2):
+                rd.engine = "BLENDER_EEVEE_NEXT"
+            else:
+                rd.engine = "BLENDER_EEVEE"
+
+            fd, tmp_path = tempfile.mkstemp(prefix="ucup_preview_", suffix=".png")
+            os.close(fd)
+            rd.resolution_x = size
+            rd.resolution_y = size
+            rd.resolution_percentage = 100
+            rd.film_transparent = True
+            rd.image_settings.file_format = "PNG"
+            rd.image_settings.color_mode = "RGBA"
+            rd.filepath = tmp_path
+
+            bpy.ops.render.render(write_still=True, scene=preview_scene.name)
+
+            with open(tmp_path, "rb") as fh:
+                png_bytes = fh.read()
+            if not png_bytes.startswith(_PNG_MAGIC):
+                return None, "Rendered material preview did not produce a valid PNG."
+            return png_bytes, None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if preview_scene is not None:
+                try:
+                    bpy.data.scenes.remove(preview_scene, do_unlink=True)
+                except Exception:
+                    pass
+            for obj in created_objects:
+                try:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                except Exception:
+                    pass
+            for mesh in created_meshes:
+                try:
+                    bpy.data.meshes.remove(mesh, do_unlink=True)
+                except Exception:
+                    pass
+            for cam in created_cameras:
+                try:
+                    bpy.data.cameras.remove(cam, do_unlink=True)
+                except Exception:
+                    pass
+            for ldata in created_lights:
+                try:
+                    bpy.data.lights.remove(ldata, do_unlink=True)
+                except Exception:
+                    pass
+            for world in created_worlds:
+                try:
+                    bpy.data.worlds.remove(world, do_unlink=True)
+                except Exception:
+                    pass
+    except Exception as exc:
+        return None, f"Failed to render material preview: {exc}"
 
 
 def export_layers_to_package(
@@ -1820,6 +2641,251 @@ def export_layers_to_package(
     return filepath, manifest
 
 
+def _import_layers_into_yp(
+    context: Any,
+    yp: Any,
+    data: Dict[str, Any],
+    extracted_files: Dict[str, str],
+    ch_map: Dict[str, str],
+    warnings: List[str],
+    target_mat: Any = None,
+    import_blank_images: bool = False,
+    set_new_decal_position: bool = True,
+    allow_empty: bool = False,
+    modify_active_object: bool = True,
+    yp_node: Any = None,
+) -> Tuple[List[Any], AssetImportContext]:
+    """Internal helper to deserialize a layer tree into `yp`."""
+    tree = yp.id_data
+    obj = context.object if context else None
+    mat = target_mat if target_mat is not None else (obj.active_material if obj else None)
+
+    asset_ctx = AssetImportContext(
+        assets_meta=data.get("assets") or {},
+        extracted_files=extracted_files,
+        import_blank=import_blank_images,
+    )
+
+    flattened = package_format.flatten_layer_tree(data.get("layers") or [], base_parent_idx=-1)
+    if not flattened:
+        if allow_empty:
+            return [], asset_ctx
+        raise ValueError("Package contains no layers to import.")
+
+    default_uv = get_default_uv_name(obj if modify_active_object else None, yp)
+    if not default_uv:
+        default_uv = "UVMap"
+    if len(yp.layers) > 0:
+        active_layer = yp.layers[yp.active_layer_index]
+        insert_base_idx = yp.active_layer_index
+        base_parent_idx = active_layer.parent_idx
+    else:
+        insert_base_idx = 0
+        base_parent_idx = -1
+
+    parent_dict = get_parent_dict(yp)
+    imported_names: List[str] = []
+    created_layers_by_pos: List[str] = []
+
+    ori_halt_update = yp.halt_update
+    ori_halt_reconnect = yp.halt_reconnect
+    yp.halt_update = True
+    yp.halt_reconnect = True
+
+    try:
+        for pos, (rel_parent, layer_data) in enumerate(flattened):
+            src_data = layer_data.get("source") or {"type": layer_data.get("type", "COLOR")}
+            layer_type = src_data.get("type", layer_data.get("type", "COLOR"))
+
+            if layer_type == "GENERATOR":
+                warnings.append(
+                    f"Layer '{layer_data.get('name', 'Layer')}' uses custom generator "
+                    f"'{src_data.get('generator_id', 'unknown')}', which is not yet supported; "
+                    f"falling back to a disabled Solid Color layer."
+                )
+                layer_type = "COLOR"
+                src_data = {"type": "COLOR", "color": [1.0, 0.0, 1.0, 1.0]}
+                layer_data = dict(layer_data)
+                layer_data["enable"] = False
+
+            mapping = layer_data.get("mapping") or {}
+            texcoord_type = mapping.get("texcoord_type", "UV")
+            uv_name = mapping.get("uv_name") or default_uv
+            if modify_active_object and obj and obj.type == "MESH" and hasattr(obj.data, "uv_layers"):
+                if uv_name not in obj.data.uv_layers:
+                    uv_name = default_uv
+
+            image = None
+            vcol = None
+            solid_color = (1.0, 1.0, 1.0)
+            if layer_type == "IMAGE":
+                image = asset_ctx.get_or_load_image(
+                    src_data.get("asset_id"),
+                    fallback_name=layer_data.get("name", "Imported Layer"),
+                )
+            elif layer_type == "COLOR":
+                c = src_data.get("color", [1.0, 1.0, 1.0, 1.0])
+                solid_color = (float(c[0]), float(c[1]), float(c[2]))
+            elif layer_type == "VCOL":
+                attr_name = src_data.get("attribute_name", "")
+                if modify_active_object:
+                    _ensure_vcol_on_active_objects(
+                        attr_name,
+                        src_data.get("data_type", "BYTE_COLOR"),
+                        src_data.get("domain", "CORNER"),
+                    )
+                    if obj and obj.type == "MESH" and attr_name:
+                        vcol = get_vertex_colors(obj).get(attr_name)
+
+            # Resolve parent index for nested groups.
+            if rel_parent == -1:
+                designated_parent = base_parent_idx
+            else:
+                parent_layer_name = created_layers_by_pos[rel_parent]
+                designated_parent = get_layer_index_by_name(yp, parent_layer_name)
+
+            layer = layer_common.add_new_layer(
+                group_tree=tree,
+                layer_name=layer_data.get("name", "Layer"),
+                layer_type=layer_type,
+                channel_idx=-1,
+                blend_type="MIX",
+                normal_blend_type="MIX",
+                normal_map_type="BUMP_MAP",
+                texcoord_type=texcoord_type,
+                uv_name=uv_name,
+                image=image,
+                vcol=vcol,
+                solid_color=solid_color,
+                hemi_space=src_data.get("hemi_space", "WORLD"),
+                hemi_use_prev_normal=bool(src_data.get("hemi_use_prev_normal", False)),
+                use_divider_alpha=bool(layer_data.get("divide_rgb_by_alpha", False)),
+                interpolation=src_data.get("interpolation", "Linear"),
+                edge_detect_radius=float(src_data.get("edge_detect_radius", 0.05)),
+                edge_detect_method=src_data.get("edge_detect_method", "CROSS"),
+                ao_distance=float(src_data.get("ao_distance", 1.0)),
+                enable=bool(layer_data.get("enable", True)),
+                use_designated_idx=True,
+                designated_index=insert_base_idx + pos,
+                designated_parent_idx=designated_parent,
+                mat=mat,
+            )
+
+            # Keep halt flags on (add_new_layer unsets halt_reconnect).
+            yp.halt_update = True
+            yp.halt_reconnect = True
+
+            created_layers_by_pos.append(layer.name)
+            imported_names.append(layer.name)
+
+            # Layer source node specifics
+            layer_source = get_layer_source(layer)
+            if layer_type == "IMAGE" and layer_source:
+                _safe_set_prop(layer_source, "interpolation", src_data.get("interpolation"))
+                _safe_set_prop(layer_source, "extension", src_data.get("extension"))
+                _safe_set_prop(layer_source, "projection", src_data.get("projection"))
+            elif layer_type == "VCOL" and layer_source and src_data.get("attribute_name"):
+                set_source_vcol_name(layer_source, src_data["attribute_name"])
+            elif layer_type == "COLOR" and layer_source and layer_source.outputs:
+                _safe_set_prop(layer_source.outputs[0], "default_value", src_data.get("color", [1.0, 1.0, 1.0, 1.0]))
+            elif layer_type == "HEMI" and layer_source:
+                _safe_set_prop(layer, "hemi_vector", src_data.get("hemi_vector", [0.0, 0.0, 1.0]))
+                _safe_set_prop(layer, "hemi_camera_ray_mask", src_data.get("hemi_camera_ray_mask", False))
+                load_hemi_props(layer, layer_source)
+            elif layer_type in PROCEDURAL_TEXTURE_TYPES and layer_source:
+                if layer_type == "VORONOI":
+                    _safe_set_prop(layer, "voronoi_feature", src_data.get("voronoi_feature"))
+                deserialize_procedural_node(src_data.get("node"), layer_source)
+
+            # Layer properties & mapping
+            _safe_set_prop(layer, "color_shortcut", layer_data.get("color_shortcut", True))
+            _safe_set_prop(layer, "divide_rgb_by_alpha", layer_data.get("divide_rgb_by_alpha", False))
+            _apply_mapping_block(layer, mapping, default_uv, modify_active_object=modify_active_object)
+            if mat and layer.uv_name:
+                check_uvmap_on_other_objects_with_same_mat(mat, layer.uv_name)
+
+            if "intensity_value" in layer_data:
+                try:
+                    set_entity_prop_value(layer, "intensity_value", float(layer_data["intensity_value"]), layer=layer)
+                except Exception:
+                    _safe_set_prop(layer, "intensity_value", float(layer_data["intensity_value"]))
+
+            # Layer-level modifiers
+            deserialize_ypaint_modifiers(layer, layer_data.get("modifiers") or [], "RGB")
+
+            # Reset channel enables before restoring matched channels.
+            for ch in layer.channels:
+                ch.enable = False
+
+            exported_layer_channels = layer_data.get("channels") or {}
+            for exp_ch_name, ch_data in exported_layer_channels.items():
+                tgt_ch_name = ch_map.get(exp_ch_name)
+                if not tgt_ch_name:
+                    continue
+                tgt_idx = next((i for i, rc in enumerate(yp.channels) if rc.name == tgt_ch_name), -1)
+                if 0 <= tgt_idx < len(layer.channels):
+                    deserialize_layer_channel(
+                        layer,
+                        layer.channels[tgt_idx],
+                        yp.channels[tgt_idx],
+                        ch_data,
+                        asset_ctx,
+                        warnings,
+                        modify_active_object=modify_active_object,
+                    )
+
+            # Transitions (after all channels are populated)
+            _apply_layer_transitions_nodes(layer)
+
+            # Masks
+            for mask_data in layer_data.get("masks") or []:
+                deserialize_mask(
+                    layer,
+                    mask_data,
+                    ch_map,
+                    yp,
+                    asset_ctx,
+                    default_uv,
+                    warnings,
+                    set_new_decal_position=set_new_decal_position,
+                    modify_active_object=modify_active_object,
+                )
+
+            if layer.texcoord_type == "Decal":
+                Decal.check_entity_decal_nodes(layer)
+                if set_new_decal_position and obj and modify_active_object:
+                    decal_obj = Decal.get_decal_object(layer)
+                    if decal_obj:
+                        decal_obj.location = context.scene.cursor.location.copy()
+
+        # Ensure pre-existing non-imported layers keep valid parent links.
+        for lay in yp.layers:
+            if lay.name in imported_names:
+                continue
+            if lay.name in parent_dict:
+                lay.parent_idx = get_layer_index_by_name(yp, parent_dict[lay.name])
+
+        # Rebuild IO, connections, and node layouts cleanly once.
+        check_uv_nodes(yp)
+        for lname in imported_names:
+            lay = yp.layers.get(lname)
+            if not lay:
+                continue
+            check_all_layer_channel_io_and_nodes(lay)
+            reconnect_layer_nodes(lay)
+            rearrange_layer_nodes(lay)
+
+        check_start_end_root_ch_nodes(tree)
+        reconnect_yp_nodes(tree)
+        rearrange_yp_nodes(tree)
+    finally:
+        yp.halt_update = ori_halt_update
+        yp.halt_reconnect = ori_halt_reconnect
+
+    imported_layers = [yp.layers.get(n) for n in imported_names if yp.layers.get(n)]
+    return imported_layers, asset_ctx
+
+
 def import_layers_from_package(
     context: Any,
     yp: Any,
@@ -1872,221 +2938,20 @@ def import_layers_from_package(
                 missing_names = ", ".join(ech["name"] for ech in unmatched)
                 warnings.append(f"Skipped unmatched channel(s): {missing_names}")
 
-        asset_ctx = AssetImportContext(
-            assets_meta=data.get("assets") or {},
+        imported_layers, asset_ctx = _import_layers_into_yp(
+            context=context,
+            yp=yp,
+            data=data,
             extracted_files=extracted_files,
-            import_blank=import_blank_images,
+            ch_map=ch_map,
+            warnings=warnings,
+            target_mat=mat,
+            import_blank_images=import_blank_images,
+            set_new_decal_position=set_new_decal_position,
+            allow_empty=False,
+            modify_active_object=True,
         )
 
-        flattened = package_format.flatten_layer_tree(data.get("layers") or [], base_parent_idx=-1)
-        if not flattened:
-            raise ValueError("Package contains no layers to import.")
-
-        default_uv = get_default_uv_name(obj, yp)
-        if len(yp.layers) > 0:
-            active_layer = yp.layers[yp.active_layer_index]
-            insert_base_idx = yp.active_layer_index
-            base_parent_idx = active_layer.parent_idx
-        else:
-            insert_base_idx = 0
-            base_parent_idx = -1
-
-        parent_dict = get_parent_dict(yp)
-        imported_names: List[str] = []
-        created_layers_by_pos: List[str] = []
-
-        ori_halt_update = yp.halt_update
-        ori_halt_reconnect = yp.halt_reconnect
-        yp.halt_update = True
-        yp.halt_reconnect = True
-
-        try:
-            for pos, (rel_parent, layer_data) in enumerate(flattened):
-                src_data = layer_data.get("source") or {"type": layer_data.get("type", "COLOR")}
-                layer_type = src_data.get("type", layer_data.get("type", "COLOR"))
-
-                if layer_type == "GENERATOR":
-                    warnings.append(
-                        f"Layer '{layer_data.get('name', 'Layer')}' uses custom generator "
-                        f"'{src_data.get('generator_id', 'unknown')}', which is not yet supported; "
-                        f"falling back to a disabled Solid Color layer."
-                    )
-                    layer_type = "COLOR"
-                    src_data = {"type": "COLOR", "color": [1.0, 0.0, 1.0, 1.0]}
-                    layer_data = dict(layer_data)
-                    layer_data["enable"] = False
-
-                mapping = layer_data.get("mapping") or {}
-                texcoord_type = mapping.get("texcoord_type", "UV")
-                uv_name = mapping.get("uv_name") or default_uv
-                if obj and obj.type == "MESH" and hasattr(obj.data, "uv_layers"):
-                    if uv_name not in obj.data.uv_layers:
-                        uv_name = default_uv
-
-                image = None
-                vcol = None
-                solid_color = (1.0, 1.0, 1.0)
-                if layer_type == "IMAGE":
-                    image = asset_ctx.get_or_load_image(
-                        src_data.get("asset_id"),
-                        fallback_name=layer_data.get("name", "Imported Layer"),
-                    )
-                elif layer_type == "COLOR":
-                    c = src_data.get("color", [1.0, 1.0, 1.0, 1.0])
-                    solid_color = (float(c[0]), float(c[1]), float(c[2]))
-                elif layer_type == "VCOL":
-                    attr_name = src_data.get("attribute_name", "")
-                    _ensure_vcol_on_active_objects(
-                        attr_name,
-                        src_data.get("data_type", "BYTE_COLOR"),
-                        src_data.get("domain", "CORNER"),
-                    )
-                    if obj and obj.type == "MESH" and attr_name:
-                        vcol = get_vertex_colors(obj).get(attr_name)
-
-                # Resolve parent index for nested groups.
-                if rel_parent == -1:
-                    designated_parent = base_parent_idx
-                else:
-                    parent_layer_name = created_layers_by_pos[rel_parent]
-                    designated_parent = get_layer_index_by_name(yp, parent_layer_name)
-
-                layer = layer_common.add_new_layer(
-                    group_tree=tree,
-                    layer_name=layer_data.get("name", "Layer"),
-                    layer_type=layer_type,
-                    channel_idx=-1,
-                    blend_type="MIX",
-                    normal_blend_type="MIX",
-                    normal_map_type="BUMP_MAP",
-                    texcoord_type=texcoord_type,
-                    uv_name=uv_name,
-                    image=image,
-                    vcol=vcol,
-                    solid_color=solid_color,
-                    hemi_space=src_data.get("hemi_space", "WORLD"),
-                    hemi_use_prev_normal=bool(src_data.get("hemi_use_prev_normal", False)),
-                    use_divider_alpha=bool(layer_data.get("divide_rgb_by_alpha", False)),
-                    interpolation=src_data.get("interpolation", "Linear"),
-                    edge_detect_radius=float(src_data.get("edge_detect_radius", 0.05)),
-                    edge_detect_method=src_data.get("edge_detect_method", "CROSS"),
-                    ao_distance=float(src_data.get("ao_distance", 1.0)),
-                    enable=bool(layer_data.get("enable", True)),
-                    use_designated_idx=True,
-                    designated_index=insert_base_idx + pos,
-                    designated_parent_idx=designated_parent,
-                )
-
-                # Keep halt flags on (add_new_layer unsets halt_reconnect).
-                yp.halt_update = True
-                yp.halt_reconnect = True
-
-                created_layers_by_pos.append(layer.name)
-                imported_names.append(layer.name)
-
-                # Layer source node specifics
-                layer_source = get_layer_source(layer)
-                if layer_type == "IMAGE" and layer_source:
-                    _safe_set_prop(layer_source, "interpolation", src_data.get("interpolation"))
-                    _safe_set_prop(layer_source, "extension", src_data.get("extension"))
-                    _safe_set_prop(layer_source, "projection", src_data.get("projection"))
-                elif layer_type == "VCOL" and layer_source and src_data.get("attribute_name"):
-                    set_source_vcol_name(layer_source, src_data["attribute_name"])
-                elif layer_type == "COLOR" and layer_source and layer_source.outputs:
-                    _safe_set_prop(layer_source.outputs[0], "default_value", src_data.get("color", [1.0, 1.0, 1.0, 1.0]))
-                elif layer_type == "HEMI" and layer_source:
-                    _safe_set_prop(layer, "hemi_vector", src_data.get("hemi_vector", [0.0, 0.0, 1.0]))
-                    _safe_set_prop(layer, "hemi_camera_ray_mask", src_data.get("hemi_camera_ray_mask", False))
-                    load_hemi_props(layer, layer_source)
-                elif layer_type in PROCEDURAL_TEXTURE_TYPES and layer_source:
-                    if layer_type == "VORONOI":
-                        _safe_set_prop(layer, "voronoi_feature", src_data.get("voronoi_feature"))
-                    deserialize_procedural_node(src_data.get("node"), layer_source)
-
-                # Layer properties & mapping
-                _safe_set_prop(layer, "color_shortcut", layer_data.get("color_shortcut", True))
-                _safe_set_prop(layer, "divide_rgb_by_alpha", layer_data.get("divide_rgb_by_alpha", False))
-                _apply_mapping_block(layer, mapping, default_uv)
-                if mat and layer.uv_name:
-                    check_uvmap_on_other_objects_with_same_mat(mat, layer.uv_name)
-
-                if "intensity_value" in layer_data:
-                    try:
-                        set_entity_prop_value(layer, "intensity_value", float(layer_data["intensity_value"]), layer=layer)
-                    except Exception:
-                        _safe_set_prop(layer, "intensity_value", float(layer_data["intensity_value"]))
-
-                # Layer-level modifiers
-                deserialize_ypaint_modifiers(layer, layer_data.get("modifiers") or [], "RGB")
-
-                # Reset channel enables before restoring matched channels.
-                for ch in layer.channels:
-                    ch.enable = False
-
-                exported_layer_channels = layer_data.get("channels") or {}
-                for exp_ch_name, ch_data in exported_layer_channels.items():
-                    tgt_ch_name = ch_map.get(exp_ch_name)
-                    if not tgt_ch_name:
-                        continue
-                    tgt_idx = next((i for i, rc in enumerate(yp.channels) if rc.name == tgt_ch_name), -1)
-                    if 0 <= tgt_idx < len(layer.channels):
-                        deserialize_layer_channel(
-                            layer,
-                            layer.channels[tgt_idx],
-                            yp.channels[tgt_idx],
-                            ch_data,
-                            asset_ctx,
-                            warnings,
-                        )
-
-                # Transitions (after all channels are populated)
-                _apply_layer_transitions_nodes(layer)
-
-                # Masks
-                for mask_data in layer_data.get("masks") or []:
-                    deserialize_mask(
-                        layer,
-                        mask_data,
-                        ch_map,
-                        yp,
-                        asset_ctx,
-                        default_uv,
-                        warnings,
-                        set_new_decal_position=set_new_decal_position,
-                    )
-
-                if layer.texcoord_type == "Decal":
-                    Decal.check_entity_decal_nodes(layer)
-                    if set_new_decal_position and obj:
-                        decal_obj = Decal.get_decal_object(layer)
-                        if decal_obj:
-                            decal_obj.location = context.scene.cursor.location.copy()
-
-            # Ensure pre-existing non-imported layers keep valid parent links.
-            for lay in yp.layers:
-                if lay.name in imported_names:
-                    continue
-                if lay.name in parent_dict:
-                    lay.parent_idx = get_layer_index_by_name(yp, parent_dict[lay.name])
-
-            # Rebuild IO, connections, and node layouts cleanly once.
-            check_uv_nodes(yp)
-            for lname in imported_names:
-                lay = yp.layers.get(lname)
-                if not lay:
-                    continue
-                check_all_layer_channel_io_and_nodes(lay)
-                reconnect_layer_nodes(lay)
-                rearrange_layer_nodes(lay)
-
-            check_start_end_root_ch_nodes(tree)
-            reconnect_yp_nodes(tree)
-            rearrange_yp_nodes(tree)
-        finally:
-            yp.halt_update = ori_halt_update
-            yp.halt_reconnect = ori_halt_reconnect
-
-    imported_layers = [yp.layers.get(n) for n in imported_names if yp.layers.get(n)]
     if imported_layers:
         yp.active_layer_index = get_layer_index(imported_layers[0])
     ListItem.refresh_list_items(yp)
@@ -2099,6 +2964,305 @@ def import_layers_from_package(
             warnings.append(f"Failed to rebake imported baked images: {exc}")
 
     return imported_layers, warnings
+
+
+def export_material_to_package(
+    mat: Any,
+    yp_node: Any,
+    filepath: str,
+    package_name: str = "",
+    author: str = "",
+    tags: Optional[List[str]] = None,
+    license_id: str = "",
+    include_baked_textures: bool = True,
+    include_preview: bool = True,
+) -> Tuple[str, Dict[str, Any], List[str]]:
+    """Export a full Ucupaint material (shader, channels, bake targets, layers, preview) to `.ucup`."""
+    if not mat:
+        raise ValueError("Cannot export: no material provided.")
+    if not yp_node or not yp_node.node_tree or not yp_node.node_tree.yp.is_ypaint_node:
+        raise ValueError("Cannot export: invalid Ucupaint node.")
+
+    yp = yp_node.node_tree.yp
+    warnings: List[str] = []
+
+    if not filepath.lower().endswith(package_format.PACKAGE_EXTENSION):
+        filepath = filepath + package_format.PACKAGE_EXTENSION
+
+    selected_pairs = [(i, l) for i, l in enumerate(yp.layers)]
+
+    with tempfile.TemporaryDirectory(prefix="ucup_export_") as temp_dir:
+        asset_ctx = AssetExportContext(temp_dir, include_baked_textures=include_baked_textures)
+
+        flat_entries: List[Tuple[int, int, Dict[str, Any]]] = []
+        for orig_idx, layer in selected_pairs:
+            layer_dict = serialize_layer(layer, yp, asset_ctx)
+            flat_entries.append((orig_idx, int(layer.parent_idx), layer_dict))
+
+        nested_layers = package_format.build_layer_tree(flat_entries)
+
+        material_payload: Dict[str, Any] = {
+            "name": mat.name,
+            "tree_name": yp.id_data.name,
+            "settings": _serialize_material_settings(mat),
+            "yp": _serialize_yp_settings(yp),
+            "shader": _serialize_material_shader(mat, yp_node, yp),
+            "bake_targets": _serialize_bake_targets(yp),
+            "bake_target_global_settings": _serialize_bake_target_global_settings(yp),
+        }
+
+        data: Dict[str, Any] = {
+            "channels": _serialize_channel_descriptors(yp, yp_node=yp_node, include_material_details=True),
+            "assets": asset_ctx.assets,
+            "layers": nested_layers,
+            "material": material_payload,
+        }
+
+        preview_bytes: Optional[bytes] = None
+        if include_preview:
+            preview_bytes, preview_warn = render_material_preview_png(mat)
+            if preview_warn:
+                warnings.append(preview_warn)
+
+        manifest = package_format.build_manifest(
+            kind=package_format.PACKAGE_KIND_MATERIAL,
+            name=package_name or mat.name,
+            ucupaint_version=get_current_version_str(),
+            blender_version=get_current_blender_version_str(),
+            author=author,
+            license_id=license_id,
+            tags=tags,
+            preview=package_format.PREVIEW_FILENAME if preview_bytes is not None else None,
+        )
+
+        package_format.write_package_zip(
+            filepath=filepath,
+            manifest=manifest,
+            data=data,
+            file_paths=asset_ctx.file_paths,
+            preview_bytes=preview_bytes,
+        )
+
+    return filepath, manifest, warnings
+
+
+def import_material_from_package(
+    context: Any,
+    filepath: str,
+    material_name: str = "",
+    assign_to_active_object: bool = False,
+    import_blank_images: bool = False,
+    rebake_bakeds: bool = False,
+    set_new_decal_position: bool = True,
+) -> Tuple[Any, Any, List[str]]:
+    """Import a full Ucupaint material from a `.ucup` package.
+
+    By default the new material is created in `bpy.data.materials` with
+    `use_fake_user = True` without modifying or assigning it to the active object.
+    """
+    warnings: List[str] = []
+    obj = context.object if context else None
+
+    with tempfile.TemporaryDirectory(prefix="ucup_import_") as temp_dir:
+        manifest, data, extracted_files = package_format.read_package_zip(
+            filepath=filepath,
+            extract_assets_dir=temp_dir,
+        )
+
+        if manifest["kind"] != package_format.PACKAGE_KIND_MATERIAL:
+            raise ValueError(
+                f"Package kind {manifest['kind']!r} is not a material package "
+                f"(expected {package_format.PACKAGE_KIND_MATERIAL!r})."
+            )
+
+        mat_payload = data.get("material") or {}
+        desired_mat_name = (
+            material_name.strip()
+            if material_name and material_name.strip()
+            else (mat_payload.get("name") or manifest.get("name") or "Imported Material")
+        )
+        new_mat_name = get_unique_name(desired_mat_name, bpy.data.materials)
+        mat = bpy.data.materials.new(new_mat_name)
+        if hasattr(mat, "use_nodes"):
+            mat.use_nodes = True
+
+        # Clear default nodes so we build a clean shader graph.
+        for n in list(mat.node_tree.nodes):
+            mat.node_tree.nodes.remove(n)
+
+        desired_tree_name = mat_payload.get("tree_name") or (Root.YP_GROUP_PREFIX + mat.name)
+        unique_tree_name = get_unique_name(desired_tree_name, bpy.data.node_groups)
+        group_tree = Root.create_new_group_tree(mat, unique_tree_name)
+        yp = group_tree.yp
+
+        yp_node = mat.node_tree.nodes.new(type="ShaderNodeGroup")
+        yp_node.node_tree = group_tree
+        yp_node.select = True
+        mat.node_tree.nodes.active = yp_node
+        mat.yp.active_ypaint_node = yp_node.name
+
+        ori_halt_update = yp.halt_update
+        ori_halt_reconnect = yp.halt_reconnect
+        yp.halt_update = True
+        yp.halt_reconnect = True
+
+        try:
+            default_uv = (
+                get_default_uv_name(obj, yp)
+                if assign_to_active_object and obj and obj.type == "MESH"
+                else "UVMap"
+            )
+            _apply_yp_settings(yp, mat_payload.get("yp"))
+            _deserialize_bake_target_global_settings(
+                yp, mat_payload.get("bake_target_global_settings"), default_uv
+            )
+
+            exported_channels = data.get("channels") or []
+            exported_bts = mat_payload.get("bake_targets")
+            has_exported_bts = bool(exported_bts)
+
+            ch_map: Dict[str, str] = {}
+            for ech in exported_channels:
+                exp_name = ech["name"]
+                non_color = _canonical_colorspace(ech.get("colorspace", "Non-Color")) == "Non-Color"
+                new_ch = channel_common.create_new_yp_channel(
+                    group_tree,
+                    name=exp_name,
+                    channel_type=ech.get("type", "RGB"),
+                    non_color=non_color,
+                    enable=False,
+                    special_type=ech.get("special_type", "NONE"),
+                    add_bake_target=not has_exported_bts,
+                )
+                # create_new_yp_channel resets halt_reconnect internally.
+                yp.halt_update = True
+                yp.halt_reconnect = True
+
+                ch_name = new_ch.name
+                ch_map[exp_name] = ch_name
+                new_ch = yp.channels.get(ch_name)
+
+                for prop_name in _ROOT_CHANNEL_MATERIAL_PROPS:
+                    if prop_name in ech and hasattr(new_ch, prop_name):
+                        if getattr(new_ch, prop_name) != ech[prop_name]:
+                            _safe_set_prop(new_ch, prop_name, ech[prop_name])
+
+                if ech.get("modifiers"):
+                    deserialize_ypaint_modifiers(new_ch, ech["modifiers"], new_ch.type)
+
+            # Update alpha_pair_name if channel names shifted during creation.
+            for ech in exported_channels:
+                new_ch = yp.channels.get(ch_map[ech["name"]])
+                if new_ch and new_ch.alpha_pair_name in ch_map:
+                    mapped_pair = ch_map[new_ch.alpha_pair_name]
+                    if new_ch.alpha_pair_name != mapped_pair:
+                        new_ch.alpha_pair_name = mapped_pair
+
+            # Recreate bake targets and remap channel references.
+            if has_exported_bts:
+                bt_map = _deserialize_bake_targets(yp, exported_bts, default_uv)
+                for bt in yp.bake_targets:
+                    for letter in ("r", "g", "b", "a"):
+                        btc = getattr(bt, letter, None)
+                        if btc and btc.channel_name in ch_map:
+                            btc.channel_name = ch_map[btc.channel_name]
+                for ech in exported_channels:
+                    new_ch = yp.channels.get(ch_map[ech["name"]])
+                    exp_bt_name = ech.get("bake_target_name", "")
+                    if new_ch and exp_bt_name in bt_map:
+                        new_ch.bake_target_name = bt_map[exp_bt_name]
+                BakeTarget.validate_channel_bake_targets(yp)
+
+            # Build group node IO sockets before applying clamp/smooth-bump or wiring the shader.
+            check_all_channel_ios(yp, reconnect=False, yp_node=yp_node, do_process_layers=False)
+            yp.halt_update = True
+            yp.halt_reconnect = True
+
+            # Apply properties whose update callbacks expect TREE_START/TREE_END sockets to exist.
+            for ech in exported_channels:
+                new_ch = yp.channels.get(ch_map[ech["name"]])
+                if not new_ch:
+                    continue
+                if "use_clamp" in ech and bool(new_ch.use_clamp) != bool(ech["use_clamp"]):
+                    _safe_set_prop(new_ch, "use_clamp", ech["use_clamp"])
+                if "enable_smooth_bump" in ech and bool(new_ch.enable_smooth_bump) != bool(ech["enable_smooth_bump"]):
+                    _safe_set_prop(new_ch, "enable_smooth_bump", ech["enable_smooth_bump"])
+
+            # Restore socket default values on the Ucupaint group node.
+            for ech in exported_channels:
+                new_ch = yp.channels.get(ch_map[ech["name"]])
+                if not new_ch:
+                    continue
+                ch_inp = yp_node.inputs.get(new_ch.name)
+                if "input_default_value" in ech and ch_inp is not None:
+                    _safe_set_prop(ch_inp, "default_value", ech["input_default_value"])
+                elif ch_inp is not None:
+                    channel_common.set_input_default_value(yp_node, new_ch)
+
+                mid_inp = yp_node.inputs.get(new_ch.name + io_suffix["MIDLEVEL"])
+                if mid_inp is not None and "midlevel_default_value" in ech:
+                    _safe_set_prop(mid_inp, "default_value", float(ech["midlevel_default_value"]))
+                scale_inp = yp_node.inputs.get(new_ch.name + io_suffix["SCALE"])
+                if scale_inp is not None and "scale_default_value" in ech:
+                    _safe_set_prop(scale_inp, "default_value", float(ech["scale_default_value"]))
+
+            # Build shader graph and apply material-level settings.
+            _build_material_shader(mat, yp_node, yp, mat_payload.get("shader"), warnings)
+            _apply_material_settings(mat, mat_payload.get("settings"))
+
+            # Import layers (empty layer list is allowed for material templates).
+            imported_layers, asset_ctx = _import_layers_into_yp(
+                context=context,
+                yp=yp,
+                data=data,
+                extracted_files=extracted_files,
+                ch_map=ch_map,
+                warnings=warnings,
+                target_mat=mat,
+                import_blank_images=import_blank_images,
+                set_new_decal_position=set_new_decal_position,
+                allow_empty=True,
+                modify_active_object=assign_to_active_object,
+                yp_node=yp_node,
+            )
+            yp.halt_update = True
+            yp.halt_reconnect = True
+
+            # Sync linear/modifier nodes and rebuild IO + connections cleanly.
+            modifier_common.check_yp_modifier_linear_nodes(yp)
+            check_yp_linear_nodes(yp)
+            check_all_channel_ios(yp, reconnect=True, yp_node=yp_node)
+        finally:
+            yp.halt_update = ori_halt_update
+            yp.halt_reconnect = ori_halt_reconnect
+
+    if imported_layers:
+        yp.active_layer_index = get_layer_index(imported_layers[0])
+    ListItem.refresh_list_items(yp, repoint_active=bool(imported_layers))
+
+    assigned = False
+    if assign_to_active_object and obj and obj.data and hasattr(obj.data, "materials"):
+        if len(obj.material_slots) > 0:
+            obj.material_slots[obj.active_material_index].material = mat
+        else:
+            obj.data.materials.append(mat)
+        assigned = True
+    else:
+        mat.use_fake_user = True
+
+    if rebake_bakeds and asset_ctx.has_baked_assets and is_bl_newer_than(2, 80):
+        if assigned:
+            try:
+                imported_ids = [get_layer_index(l) for l in imported_layers]
+                bpy.ops.wm.y_rebake_specific_layers(layer_ids=str(imported_ids))
+            except Exception as exc:
+                warnings.append(f"Failed to rebake imported baked images: {exc}")
+        else:
+            warnings.append(
+                "Skipped rebaking imported baked images because the material is not assigned to the active object."
+            )
+
+    return mat, yp_node, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -2281,9 +3445,184 @@ class YImportLayerPackage(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class YExportMaterialPackage(bpy.types.Operator, ExportHelper):
+    bl_idname = "wm.y_export_material_package"
+    bl_label = "Export Material (.ucup)"
+    bl_description = "Export the active material with its Ucupaint shader, channels, bake targets, layers, and preview as a .ucup package"
+    bl_options = {"REGISTER"}
+
+    filename_ext = package_format.PACKAGE_EXTENSION
+    filter_glob: StringProperty(
+        default="*" + package_format.PACKAGE_EXTENSION,
+        options={"HIDDEN"},
+    )
+
+    package_name: StringProperty(
+        name="Package Name",
+        description="Display name stored in manifest.json (defaults to material name)",
+        default="",
+    )
+
+    author: StringProperty(
+        name="Author",
+        description="Optional author name stored in manifest.json",
+        default="",
+    )
+
+    tags: StringProperty(
+        name="Tags",
+        description="Optional comma-separated tags stored in manifest.json",
+        default="",
+    )
+
+    license_id: StringProperty(
+        name="License",
+        description="Optional license identifier stored in manifest.json (e.g. CC0-1.0, CC-BY-4.0)",
+        default="",
+    )
+
+    include_baked_textures: BoolProperty(
+        name="Include Baked Textures",
+        description="Bundle baked image pixels in addition to bake recipes",
+        default=True,
+    )
+
+    include_preview: BoolProperty(
+        name="Include Preview Thumbnail",
+        description="Render and bundle a preview.png thumbnail inside the package",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        mat = get_active_material()
+        node = get_active_ypaint_node()
+        return mat is not None and node is not None
+
+    @classmethod
+    def description(cls, context, properties):
+        return get_operator_description(cls)
+
+    def invoke(self, context, event):
+        mat = get_active_material()
+        default_name = mat.name if mat else "Material"
+        if not self.package_name:
+            self.package_name = default_name
+        if not self.filepath:
+            self.filepath = _sanitize_filename(default_name) + package_format.PACKAGE_EXTENSION
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        mat = get_active_material()
+        node = get_active_ypaint_node()
+        if not mat or not node:
+            self.report({"ERROR"}, "No active material with " + get_addon_title() + " node!")
+            return {"CANCELLED"}
+
+        tag_list = [t.strip() for t in self.tags.split(",") if t.strip()]
+        try:
+            out_path, _manifest, warnings = export_material_to_package(
+                mat=mat,
+                yp_node=node,
+                filepath=self.filepath,
+                package_name=self.package_name,
+                author=self.author,
+                tags=tag_list,
+                license_id=self.license_id,
+                include_baked_textures=self.include_baked_textures,
+                include_preview=self.include_preview,
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Material export failed: {exc}")
+            return {"CANCELLED"}
+
+        for msg in warnings:
+            self.report({"WARNING"}, msg)
+        self.report({"INFO"}, f"Exported material package to {out_path}")
+        return {"FINISHED"}
+
+
+class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
+    bl_idname = "wm.y_import_material_package"
+    bl_label = "Import Material (.ucup)"
+    bl_description = "Import a Ucupaint material from a .ucup package into the current blend file"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = package_format.PACKAGE_EXTENSION
+    filter_glob: StringProperty(
+        default="*" + package_format.PACKAGE_EXTENSION,
+        options={"HIDDEN"},
+    )
+
+    material_name: StringProperty(
+        name="Material Name",
+        description="Optional override name for the imported material (defaults to package name)",
+        default="",
+    )
+
+    assign_to_active_object: BoolProperty(
+        name="Assign to Active Object",
+        description="Assign the imported material to the active object's material slot (off keeps it available without applying)",
+        default=False,
+    )
+
+    import_blank_images: BoolProperty(
+        name="Import Blank Images",
+        description="Create blank images instead of loading bundled image pixels",
+        default=False,
+    )
+
+    rebake_bakeds: BoolProperty(
+        name="Rebake Baked Images",
+        description="Automatically rebake imported baked maps (requires assigning to active object)",
+        default=False,
+    )
+
+    set_new_decal_position: BoolProperty(
+        name="Place Decals at 3D Cursor",
+        description="Position imported decal empties at the 3D Cursor",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return True
+
+    @classmethod
+    def description(cls, context, properties):
+        return get_operator_description(cls)
+
+    def execute(self, context):
+        try:
+            mat, _yp_node, warnings = import_material_from_package(
+                context=context,
+                filepath=self.filepath,
+                material_name=self.material_name,
+                assign_to_active_object=self.assign_to_active_object,
+                import_blank_images=self.import_blank_images,
+                rebake_bakeds=self.rebake_bakeds,
+                set_new_decal_position=self.set_new_decal_position,
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Material import failed: {exc}")
+            return {"CANCELLED"}
+
+        for msg in warnings:
+            self.report({"WARNING"}, msg)
+        if self.assign_to_active_object:
+            self.report({"INFO"}, f"Imported and assigned material '{mat.name}'")
+        else:
+            self.report({"INFO"}, f"Imported material '{mat.name}' (available in material list)")
+        return {"FINISHED"}
+
+
 classes = (
     YExportLayerPackage,
     YImportLayerPackage,
+    YExportMaterialPackage,
+    YImportMaterialPackage,
 )
 
 
