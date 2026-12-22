@@ -369,6 +369,97 @@ class TestMaterialPackageFormat(unittest.TestCase):
         self.assertEqual(pf.resolve_shader_socket_name("Base Color", bl4_sockets), "Base Color")
         self.assertIsNone(pf.resolve_shader_socket_name("NonExistent Socket", bl4_sockets))
 
+    def test_infer_pbr_channel_role(self):
+        self.assertEqual(pf.infer_pbr_channel_role("Color", "NONE", "Base Color"), "BASE_COLOR")
+        self.assertEqual(pf.infer_pbr_channel_role("Diffuse Map"), "OTHER")
+        self.assertEqual(pf.infer_pbr_channel_role("Albedo"), "BASE_COLOR")
+        self.assertEqual(pf.infer_pbr_channel_role("Ambient Occlusion"), "AO")
+        self.assertEqual(pf.infer_pbr_channel_role("Custom Bump", "NORMAL"), "NORMAL")
+        self.assertEqual(pf.infer_pbr_channel_role("Opacity", "ALPHA"), "ALPHA")
+        self.assertEqual(pf.infer_pbr_channel_role("Height", "HEIGHT"), "HEIGHT")
+        self.assertEqual(pf.infer_pbr_channel_role("VDisp", "VDISP"), "VDISP")
+        self.assertEqual(pf.infer_pbr_channel_role("Glow", "NONE", "Emission Color"), "EMISSIVE")
+        self.assertEqual(pf.infer_pbr_channel_role(""), "NONE")
+
+    def test_validate_baked_maps_and_extract(self):
+        data = self._sample_material_data()
+        data["baked_maps"] = [
+            {
+                "id": "baked_001_color",
+                "name": "Steel Color",
+                "bake_target_name": "Steel Color",
+                "files": ["baked/baked_001_color.png"],
+                "is_udim": False,
+                "colorspace": "sRGB",
+                "channels": {
+                    "r": {"channel": "Color", "role": "BASE_COLOR", "subchannel": 0, "invert": False, "default": 0.0},
+                    "g": {"channel": "Color", "role": "BASE_COLOR", "subchannel": 1, "invert": False, "default": 0.0},
+                    "b": {"channel": "Color", "role": "BASE_COLOR", "subchannel": 2, "invert": False, "default": 0.0},
+                    "a": {"channel": "", "role": "NONE", "subchannel": 0, "invert": False, "default": 1.0},
+                },
+            }
+        ]
+        pf.validate_material_data(data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_with = os.path.join(tmp, "with_baked.ucup")
+            manifest_with = pf.build_manifest(
+                kind=pf.PACKAGE_KIND_MATERIAL,
+                name="Steel",
+                has_baked_maps=True,
+            )
+            pf.write_package_zip(
+                pkg_with,
+                manifest_with,
+                data,
+                binary_files={"baked/baked_001_color.png": b"\x89PNG\r\n\x1a\nbaked"},
+            )
+            self.assertTrue(pf.package_has_baked_maps(pkg_with))
+            extract_dir = os.path.join(tmp, "ext")
+            _m, _d, extracted = pf.read_package_zip(pkg_with, extract_assets_dir=extract_dir)
+            self.assertIn("baked/baked_001_color.png", extracted)
+
+            # Fallback inspection when manifest lacks has_baked_maps hint.
+            pkg_fallback = os.path.join(tmp, "fallback.ucup")
+            manifest_no_hint = pf.build_manifest(kind=pf.PACKAGE_KIND_MATERIAL, name="Steel")
+            pf.write_package_zip(pkg_fallback, manifest_no_hint, data)
+            self.assertTrue(pf.package_has_baked_maps(pkg_fallback))
+
+            pkg_empty = os.path.join(tmp, "empty_baked.ucup")
+            manifest_false = pf.build_manifest(kind=pf.PACKAGE_KIND_MATERIAL, name="Steel", has_baked_maps=False)
+            pf.write_package_zip(pkg_empty, manifest_false, self._sample_material_data())
+            self.assertFalse(pf.package_has_baked_maps(pkg_empty))
+
+    def test_validate_baked_maps_errors(self):
+        bad = self._sample_material_data()
+        bad["baked_maps"] = "nope"
+        with self.assertRaises(ValueError):
+            pf.validate_material_data(bad)
+
+        bad_slot = self._sample_material_data()
+        bad_slot["baked_maps"] = [
+            {
+                "id": "b1",
+                "name": "Bad",
+                "files": ["baked/b1.png"],
+                "channels": {"z": {}},
+            }
+        ]
+        with self.assertRaises(ValueError):
+            pf.validate_material_data(bad_slot)
+
+        bad_path = self._sample_material_data()
+        bad_path["baked_maps"] = [
+            {
+                "id": "b1",
+                "name": "Bad",
+                "files": ["../escape.png"],
+                "channels": {"r": {"role": "METALLIC"}},
+            }
+        ]
+        with self.assertRaises(ValueError):
+            pf.validate_material_data(bad_path)
+
 
 if __name__ == "__main__":
     unittest.main()

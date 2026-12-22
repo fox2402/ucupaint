@@ -447,6 +447,157 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
         self._created_materials.append(imp_mat)
         self.assertEqual(bpy.context.object.active_material, imp_mat)
 
+    def _attach_dummy_baked_images(self, yp):
+        """Attach packed 4x4 images onto bake targets to simulate a baked Ucupaint node."""
+        tree = yp.id_data
+        created_imgs = []
+        for bt in yp.bake_targets:
+            img_name = f"__test_baked_{bt.name}"
+            img = bpy.data.images.new(img_name, width=4, height=4, alpha=True)
+            img.pixels.foreach_set([0.5, 0.5, 1.0, 1.0] * 16)
+            img.pack()
+            if hasattr(img, "y_bake_info"):
+                img.y_bake_info.is_baked = True
+                img.y_bake_info.is_baked_channel = True
+            tex_node = tree.nodes.new("ShaderNodeTexImage")
+            tex_node.image = img
+            bt.baked_node = tex_node.name
+            created_imgs.append(img)
+
+            # Set DirectX green-flip on Normal target if present.
+            if bt.r.channel_name == "Normal" and bt.g.channel_name == "Normal":
+                bt.g.invert_value = True
+
+            # Set max height node on Height target if present.
+            if bt.r.channel_name == "Height":
+                val_node = tree.nodes.new("ShaderNodeValue")
+                val_node.outputs[0].default_value = 0.25
+                bt.max_value_node = val_node.name
+        return created_imgs
+
+    def test_material_baked_maps_export_and_import_modes(self):
+        package_format = _import_submodule("package_format")
+        package_io = _import_submodule("package_io")
+        channel_common = _import_submodule("channel_common")
+
+        bpy.ops.wm.y_quick_ypaint_node_setup(
+            type="BSDF_PRINCIPLED",
+            enable_ao=True,
+            enable_alpha=True,
+            enable_height=True,
+            enable_normal=True,
+            use_orm_bake_target=True,
+        )
+        mat = bpy.context.object.active_material
+        yp_node = self._find_yp_node(mat)
+        yp = yp_node.node_tree.yp
+
+        height_ch = yp.channels.get("Height")
+        height_ch.use_height_as_bump = False
+
+        bpy.ops.wm.y_new_layer(name="Paint Layer", type="COLOR", uv_map="UVMap")
+        dummy_imgs = self._attach_dummy_baked_images(yp)
+
+        try:
+            # 1. Export with baked maps enabled.
+            pkg_baked = os.path.join(self.tmp_dir, "with_baked.ucup")
+            out_path, manifest, _warnings = package_io.export_material_to_package(
+                mat=mat,
+                yp_node=yp_node,
+                filepath=pkg_baked,
+                include_baked_maps=True,
+                include_preview=False,
+            )
+            self.assertTrue(manifest.get("has_baked_maps"))
+            self.assertTrue(package_format.package_has_baked_maps(out_path))
+            _m, data, _ext = package_format.read_package_zip(out_path)
+            self.assertIn("baked_maps", data)
+            self.assertGreater(len(data["baked_maps"]), 0)
+            norm_entries = [b for b in data["baked_maps"] if b.get("normal_convention") is not None]
+            self.assertEqual(len(norm_entries), 1)
+            self.assertEqual(norm_entries[0]["normal_convention"], "DIRECTX")
+
+            # 2. Export with baked maps disabled.
+            pkg_no_baked = os.path.join(self.tmp_dir, "no_baked.ucup")
+            out_no, manifest_no, _w_no = package_io.export_material_to_package(
+                mat=mat,
+                yp_node=yp_node,
+                filepath=pkg_no_baked,
+                include_baked_maps=False,
+                include_preview=False,
+            )
+            self.assertFalse(manifest_no.get("has_baked_maps"))
+            self.assertFalse(package_format.package_has_baked_maps(out_no))
+
+            # Importing BAKED on a package without baked maps must raise ValueError.
+            with self.assertRaises(ValueError):
+                package_io.import_material_from_package(
+                    context=bpy.context,
+                    filepath=out_no,
+                    import_mode="BAKED",
+                )
+
+            # 3. Import BAKED only -> standalone material without Ucupaint node.
+            orig_mat = bpy.context.object.active_material
+            baked_mat, baked_yp_node, _w1 = package_io.import_material_from_package(
+                context=bpy.context,
+                filepath=out_path,
+                material_name="Imported Baked Only",
+                import_mode="BAKED",
+            )
+            self._created_materials.append(baked_mat)
+            self.assertIsNone(baked_yp_node)
+            self.assertEqual(bpy.context.object.active_material, orig_mat)
+            self.assertTrue(baked_mat.use_fake_user)
+            nodes = baked_mat.node_tree.nodes
+            self.assertTrue(any(n.type == "TEX_IMAGE" for n in nodes))
+            self.assertTrue(any(n.type == "NORMAL_MAP" for n in nodes))
+            self.assertTrue(any(n.type == "DISPLACEMENT" for n in nodes))
+            self.assertIsNotNone(
+                next((n for n in nodes if n.type in ("SEPARATE_COLOR", "SEPRGB")), None)
+            )
+            ao_node = next((n for n in nodes if n.label.endswith("AO Multiply")), None)
+            self.assertIsNotNone(ao_node)
+
+            # 4. Import LAYERS only -> Ucupaint node + layers, use_baked == False.
+            layers_mat, layers_yp_node, _w2 = package_io.import_material_from_package(
+                context=bpy.context,
+                filepath=out_path,
+                material_name="Imported Layers Only",
+                import_mode="LAYERS",
+            )
+            self._created_materials.append(layers_mat)
+            self.assertIsNotNone(layers_yp_node)
+            self.assertEqual(len(layers_yp_node.node_tree.yp.layers), 1)
+            self.assertFalse(layers_yp_node.node_tree.yp.use_baked)
+            self.assertTrue(all(bt.baked_node == "" for bt in layers_yp_node.node_tree.yp.bake_targets))
+
+            # 5. Import BOTH -> Ucupaint node + layers AND restored baked maps + use_baked == True.
+            both_mat, both_yp_node, _w3 = package_io.import_material_from_package(
+                context=bpy.context,
+                filepath=out_path,
+                material_name="Imported Both",
+                import_mode="BOTH",
+            )
+            self._created_materials.append(both_mat)
+            self.assertIsNotNone(both_yp_node)
+            both_yp = both_yp_node.node_tree.yp
+            self.assertEqual(len(both_yp.layers), 1)
+            self.assertTrue(both_yp.use_baked)
+            self.assertTrue(any(bt.baked_node != "" for bt in both_yp.bake_targets))
+            for bt in both_yp.bake_targets:
+                if bt.baked_node:
+                    tn = both_yp.id_data.nodes.get(bt.baked_node)
+                    self.assertIsNotNone(tn)
+                    self.assertIsNotNone(tn.image)
+        finally:
+            for img in dummy_imgs:
+                try:
+                    if img and img.name in bpy.data.images:
+                        bpy.data.images.remove(img, do_unlink=True)
+                except Exception:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
