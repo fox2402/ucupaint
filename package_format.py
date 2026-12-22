@@ -31,8 +31,76 @@ MANIFEST_FILENAME = "manifest.json"
 DEFAULT_ENTRY_FILENAME = "data.json"
 PREVIEW_FILENAME = "preview.png"
 
-ALLOWED_ASSET_PREFIXES = ("assets/", "generators/")
+ALLOWED_ASSET_PREFIXES = ("assets/", "generators/", "baked/")
 SPECIAL_CHANNEL_TYPES = {"NORMAL", "HEIGHT", "ALPHA", "VDISP"}
+
+PBR_CHANNEL_ROLES = {
+    "BASE_COLOR",
+    "METALLIC",
+    "ROUGHNESS",
+    "AO",
+    "NORMAL",
+    "EMISSIVE",
+    "ALPHA",
+    "HEIGHT",
+    "VDISP",
+    "SPECULAR",
+    "COAT",
+    "OTHER",
+    "NONE",
+}
+
+_PBR_NAME_TO_ROLE: Dict[str, str] = {
+    "base color": "BASE_COLOR",
+    "color": "BASE_COLOR",
+    "albedo": "BASE_COLOR",
+    "diffuse": "BASE_COLOR",
+    "metallic": "METALLIC",
+    "metalness": "METALLIC",
+    "roughness": "ROUGHNESS",
+    "ambient occlusion": "AO",
+    "occlusion": "AO",
+    "ao": "AO",
+    "emission": "EMISSIVE",
+    "emission color": "EMISSIVE",
+    "emissive": "EMISSIVE",
+    "alpha": "ALPHA",
+    "opacity": "ALPHA",
+    "normal": "NORMAL",
+    "bump": "NORMAL",
+    "height": "HEIGHT",
+    "displacement": "HEIGHT",
+    "specular": "SPECULAR",
+    "specular ior level": "SPECULAR",
+    "coat": "COAT",
+    "coat weight": "COAT",
+    "clearcoat": "COAT",
+}
+
+
+def infer_pbr_channel_role(
+    ch_name: str,
+    special_type: str = "NONE",
+    shader_socket: str = "",
+) -> str:
+    """Infer a standardized PBR role for a baked channel slot."""
+    if not ch_name or not ch_name.strip():
+        return "NONE"
+
+    sp = (special_type or "NONE").upper()
+    if sp in ("NORMAL", "ALPHA", "HEIGHT", "VDISP"):
+        return sp
+
+    if shader_socket:
+        sock_role = _PBR_NAME_TO_ROLE.get(shader_socket.strip().lower())
+        if sock_role:
+            return sock_role
+
+    name_role = _PBR_NAME_TO_ROLE.get(ch_name.strip().lower())
+    if name_role:
+        return name_role
+
+    return "OTHER"
 
 # Bidirectional mapping between Blender 3.x and 4.x Principled BSDF socket names.
 PRINCIPLED_SOCKET_ALIASES: Dict[str, Tuple[str, ...]] = {
@@ -238,6 +306,32 @@ def validate_material_data(data: Any) -> None:
             if not isinstance(bt_name, str) or not bt_name.strip():
                 raise ValueError(f"material.bake_targets[{idx}].name must be a non-empty string")
 
+    if "baked_maps" in data:
+        baked_maps = data["baked_maps"]
+        if not isinstance(baked_maps, list):
+            raise ValueError("Package data 'baked_maps' must be a list")
+        for idx, bmap in enumerate(baked_maps):
+            loc = f"baked_maps[{idx}]"
+            if not isinstance(bmap, dict):
+                raise ValueError(f"{loc} must be an object")
+            for req_str in ("id", "name"):
+                val = bmap.get(req_str)
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"{loc}.{req_str} must be a non-empty string")
+            files = bmap.get("files")
+            if not isinstance(files, list):
+                raise ValueError(f"{loc}.files must be a list")
+            for fpath in files:
+                validate_archive_member_path(fpath)
+            channels = bmap.get("channels")
+            if not isinstance(channels, dict):
+                raise ValueError(f"{loc}.channels must be an object")
+            for slot_key, slot_val in channels.items():
+                if slot_key not in ("r", "g", "b", "a"):
+                    raise ValueError(f"{loc}.channels contains invalid slot key {slot_key!r}")
+                if not isinstance(slot_val, dict):
+                    raise ValueError(f"{loc}.channels[{slot_key!r}] must be an object")
+
 
 def migrate_package_data(manifest: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
     """Run JSON-to-JSON format migrations prior to Blender deserialization.
@@ -259,6 +353,7 @@ def build_manifest(
     preview: Optional[str] = None,
     entry: str = DEFAULT_ENTRY_FILENAME,
     dependencies: Optional[Dict[str, Any]] = None,
+    has_baked_maps: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Construct a validated manifest dict for a `.ucup` package."""
     manifest: Dict[str, Any] = {
@@ -275,6 +370,8 @@ def build_manifest(
     }
     if preview:
         manifest["preview"] = validate_archive_member_path(preview)
+    if has_baked_maps is not None:
+        manifest["has_baked_maps"] = bool(has_baked_maps)
     validate_manifest(manifest)
     return manifest
 
@@ -361,6 +458,33 @@ def read_package_preview(filepath: str) -> Optional[bytes]:
             if validate_archive_member_path(info.filename) == safe_preview:
                 return zf.read(info)
     return None
+
+
+def package_has_baked_maps(filepath: str) -> bool:
+    """Return True if a `.ucup` package contains baked channel maps."""
+    with zipfile.ZipFile(filepath, mode="r") as zf:
+        members_by_safe: Dict[str, zipfile.ZipInfo] = {}
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            safe_name = validate_archive_member_path(info.filename)
+            members_by_safe[safe_name] = info
+
+        if MANIFEST_FILENAME not in members_by_safe:
+            raise ValueError(f"Package is missing {MANIFEST_FILENAME!r}")
+
+        manifest = json.loads(zf.read(members_by_safe[MANIFEST_FILENAME]).decode("utf-8"))
+        validate_manifest(manifest)
+
+        if isinstance(manifest.get("has_baked_maps"), bool):
+            return manifest["has_baked_maps"]
+
+        entry_path = validate_archive_member_path(manifest.get("entry", DEFAULT_ENTRY_FILENAME))
+        if entry_path not in members_by_safe:
+            return False
+
+        data = json.loads(zf.read(members_by_safe[entry_path]).decode("utf-8"))
+        return bool(data.get("baked_maps"))
 
 
 def read_package_zip(

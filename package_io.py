@@ -248,6 +248,11 @@ _BAKE_TARGET_GLOBAL_EXTRA_PROPS = (
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
+IMPORT_MODE_LAYERS = "LAYERS"
+IMPORT_MODE_BAKED = "BAKED"
+IMPORT_MODE_BOTH = "BOTH"
+_VALID_IMPORT_MODES = (IMPORT_MODE_LAYERS, IMPORT_MODE_BAKED, IMPORT_MODE_BOTH)
+
 
 def _to_json_value(val: Any) -> Any:
     """Convert Blender/mathutils values into plain JSON-serializable Python values."""
@@ -606,6 +611,7 @@ class AssetExportContext:
         asset_id: str,
         ext: str,
         is_float: bool,
+        archive_prefix: str = "assets",
     ) -> List[str]:
         rel_files: List[str] = []
         scratch_dir = os.path.join(self.temp_dir, f"_udim_{asset_id}")
@@ -623,10 +629,41 @@ class AssetExportContext:
             filename = f"{asset_id}.{tile.number}.{ext}"
             disk_path = os.path.join(scratch_dir, filename)
             if os.path.isfile(disk_path):
-                rel_path = f"assets/{filename}"
+                rel_path = f"{archive_prefix}/{filename}"
                 self.file_paths[rel_path] = disk_path
                 rel_files.append(rel_path)
         return rel_files
+
+    def export_baked_map_image(
+        self,
+        image: Any,
+        base_name: str,
+    ) -> Tuple[str, List[str], bool, str, str, bool, List[int]]:
+        """Export a bake-target image under `baked/` and return its metadata tuple."""
+        self._counter += 1
+        stem = _sanitize_filename(base_name)[:40]
+        baked_id = f"baked_{self._counter:03d}_{stem}"
+
+        is_float = bool(getattr(image, "is_float", False))
+        ext = "exr" if is_float else "png"
+        colorspace = _canonical_colorspace(image.colorspace_settings.name)
+        alpha_mode = getattr(image, "alpha_mode", "STRAIGHT")
+        is_udim = bool(getattr(image, "source", "") == "TILED")
+        size = [int(image.size[0]), int(image.size[1])]
+
+        if is_udim:
+            rel_files = self._extract_standard_udim(
+                image, baked_id, ext, is_float, archive_prefix="baked"
+            )
+        else:
+            filename = f"{baked_id}.{ext}"
+            disk_path = os.path.join(self.temp_dir, filename)
+            self._save_temp_image_copy(image, disk_path, is_float)
+            rel_path = f"baked/{filename}"
+            self.file_paths[rel_path] = disk_path
+            rel_files = [rel_path]
+
+        return baked_id, rel_files, is_udim, colorspace, alpha_mode, is_float, size
 
     def register_image(
         self,
@@ -800,6 +837,57 @@ class AssetImportContext:
             _apply_bake_recipe(getattr(img, "y_bake_info", None), meta["bake_recipe"])
 
         self._cache[asset_id] = img
+        return img
+
+    def load_baked_map_image(self, bmap_meta: Dict[str, Any], fallback_name: str = "Baked Map") -> Any:
+        """Load and pack a `baked_maps` entry image (single or UDIM)."""
+        bmap_id = bmap_meta.get("id") or fallback_name
+        cache_key = f"__baked__::{bmap_id}"
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
+        files = bmap_meta.get("files") or []
+        is_udim = bool(bmap_meta.get("is_udim", False))
+        colorspace = _resolve_colorspace(bmap_meta.get("colorspace", "Non-Color"))
+        alpha_mode = bmap_meta.get("alpha_mode", "STRAIGHT")
+        target_name = bmap_meta.get("name") or fallback_name
+
+        img = None
+        if self.import_blank or not files:
+            img = self._create_blank_image(bmap_meta, target_name)
+        elif is_udim:
+            disk_tiles = [self.extracted_files[f] for f in files if f in self.extracted_files]
+            if disk_tiles:
+                first_tile = sorted(disk_tiles)[0]
+                img = bpy.data.images.load(first_tile, check_existing=False)
+                img.source = "TILED"
+                img.name = get_unique_name(target_name, bpy.data.images)
+                img.colorspace_settings.name = colorspace
+                _safe_set_prop(img, "alpha_mode", alpha_mode)
+                try:
+                    UDIM.pack_udim(img)
+                except Exception:
+                    try:
+                        img.pack()
+                    except Exception:
+                        pass
+            else:
+                img = self._create_blank_image(bmap_meta, target_name)
+        else:
+            disk_path = self.extracted_files.get(files[0])
+            if disk_path and os.path.isfile(disk_path):
+                img = bpy.data.images.load(disk_path, check_existing=False)
+                img.name = get_unique_name(target_name, bpy.data.images)
+                img.colorspace_settings.name = colorspace
+                _safe_set_prop(img, "alpha_mode", alpha_mode)
+                try:
+                    img.pack()
+                except Exception:
+                    pass
+            else:
+                img = self._create_blank_image(bmap_meta, target_name)
+
+        self._cache[cache_key] = img
         return img
 
 
@@ -2966,6 +3054,409 @@ def import_layers_from_package(
     return imported_layers, warnings
 
 
+def _serialize_baked_maps(
+    yp: Any,
+    shader_data: Dict[str, Any],
+    asset_ctx: AssetExportContext,
+) -> List[Dict[str, Any]]:
+    """Bundle baked bake-target images and standardized PBR slot metadata."""
+    tree = yp.id_data
+    ch_to_socket: Dict[str, str] = {}
+    for conn in shader_data.get("connections") or []:
+        ch_name = conn.get("channel", "")
+        target = conn.get("target", "")
+        if target == "SHADER_INPUT" and ch_name:
+            ch_to_socket[ch_name] = conn.get("socket", "")
+            if conn.get("via") == "AO_MULTIPLY" and conn.get("ao_channel"):
+                ch_to_socket[conn["ao_channel"]] = "Ambient Occlusion"
+        elif target == "ALPHA" and ch_name:
+            ch_to_socket[ch_name] = "Alpha"
+        elif target == "DISPLACEMENT" and ch_name:
+            ch_to_socket[ch_name] = "Displacement"
+        elif target == "VECTOR_DISPLACEMENT" and ch_name:
+            ch_to_socket[ch_name] = "Vector Displacement"
+
+    baked_maps: List[Dict[str, Any]] = []
+    for bt in getattr(yp, "bake_targets", ()):
+        if getattr(bt, "data_type", "IMAGE") != "IMAGE":
+            continue
+        baked_node_name = getattr(bt, "baked_node", "")
+        bt_node = tree.nodes.get(baked_node_name) if baked_node_name else None
+        if not bt_node or bt_node.type != "TEX_IMAGE" or not bt_node.image:
+            continue
+
+        baked_id, rel_files, is_udim, colorspace, alpha_mode, is_float, size = (
+            asset_ctx.export_baked_map_image(bt_node.image, bt.name)
+        )
+
+        channels_meta: Dict[str, Dict[str, Any]] = {}
+        has_normal_rgb = False
+        for letter in ("r", "g", "b", "a"):
+            btc = getattr(bt, letter, None)
+            if btc is None:
+                continue
+            ch_name = getattr(btc, "channel_name", "")
+            root_ch = yp.channels.get(ch_name) if ch_name else None
+            special_type = root_ch.special_type if root_ch else "NONE"
+            shader_socket = ch_to_socket.get(ch_name, "")
+            role = (
+                package_format.infer_pbr_channel_role(ch_name, special_type, shader_socket)
+                if ch_name
+                else "NONE"
+            )
+            if letter in ("r", "g", "b") and role == "NORMAL":
+                has_normal_rgb = True
+            channels_meta[letter] = {
+                "channel": ch_name,
+                "role": role,
+                "subchannel": int(getattr(btc, "subchannel_index", "0")),
+                "invert": bool(getattr(btc, "invert_value", False)),
+                "default": float(getattr(btc, "default_value", 0.0)),
+            }
+
+        normal_convention: Optional[str] = None
+        if has_normal_rgb:
+            g_invert = bool(channels_meta.get("g", {}).get("invert", False))
+            normal_convention = "DIRECTX" if g_invert else "OPENGL"
+
+        max_height: Optional[float] = None
+        max_node_name = getattr(bt, "max_value_node", "")
+        max_node = tree.nodes.get(max_node_name) if max_node_name else None
+        if max_node and max_node.outputs:
+            try:
+                max_height = float(max_node.outputs[0].default_value)
+            except Exception:
+                max_height = None
+
+        entry: Dict[str, Any] = {
+            "id": baked_id,
+            "name": bt.name,
+            "bake_target_name": bt.name,
+            "files": rel_files,
+            "is_udim": is_udim,
+            "colorspace": colorspace,
+            "alpha_mode": alpha_mode,
+            "is_float": is_float,
+            "size": size,
+            "interpolation": getattr(bt_node, "interpolation", getattr(bt, "interpolation", "Linear")),
+            "uv_map": BakeTarget.get_bake_target_uv_name(bt),
+            "height_normalize": bool(getattr(bt, "height_normalize", True)),
+            "normal_includes_height": bool(getattr(bt, "normal_includes_height", True)),
+            "normal_convention": normal_convention,
+            "max_height": max_height,
+            "channels": channels_meta,
+        }
+        baked_maps.append(entry)
+
+    return baked_maps
+
+
+def _new_separate_color_node(nodes: Any) -> Any:
+    if is_bl_newer_than(3, 3):
+        return nodes.new("ShaderNodeSeparateColor")
+    return nodes.new("ShaderNodeSeparateRGB")
+
+
+def _new_combine_color_node(nodes: Any) -> Any:
+    if is_bl_newer_than(3, 3):
+        return nodes.new("ShaderNodeCombineColor")
+    return nodes.new("ShaderNodeCombineRGB")
+
+
+def _import_material_baked_only(
+    context: Any,
+    manifest: Dict[str, Any],
+    data: Dict[str, Any],
+    extracted_files: Dict[str, str],
+    material_name: str = "",
+    assign_to_active_object: bool = False,
+    import_blank_images: bool = False,
+) -> Tuple[Any, None, List[str]]:
+    """Build a lightweight Blender material wired directly to bundled `baked_maps`."""
+    warnings: List[str] = []
+    baked_maps = data.get("baked_maps") or []
+    if not baked_maps:
+        raise ValueError("This .ucup package does not contain baked maps.")
+
+    mat_payload = data.get("material") or {}
+    shader_data = mat_payload.get("shader") or {}
+    desired_mat_name = (
+        material_name.strip()
+        if material_name and material_name.strip()
+        else (mat_payload.get("name") or manifest.get("name") or "Imported Material")
+    )
+    new_mat_name = get_unique_name(desired_mat_name, bpy.data.materials)
+    mat = bpy.data.materials.new(new_mat_name)
+    if hasattr(mat, "use_nodes"):
+        mat.use_nodes = True
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    for n in list(nodes):
+        nodes.remove(n)
+
+    main_bsdf = _create_main_bsdf_node(nodes, shader_data, warnings)
+    main_bsdf.location = (200.0, 0.0)
+    mat_out = nodes.new(type="ShaderNodeOutputMaterial")
+    mat_out.is_active_output = True
+    mat_out.location = (520.0, 0.0)
+    if main_bsdf.outputs and mat_out.inputs:
+        links.new(main_bsdf.outputs[0], mat_out.inputs[0])
+
+    _apply_shader_inputs_and_props(main_bsdf, shader_data)
+    _apply_material_settings(mat, mat_payload.get("settings"))
+
+    asset_ctx = AssetImportContext(
+        assets_meta=data.get("assets") or {},
+        extracted_files=extracted_files,
+        import_blank=import_blank_images,
+    )
+
+    sep_cache: Dict[str, Any] = {}
+    role_sockets: Dict[str, Any] = {}
+    role_meta: Dict[str, Dict[str, Any]] = {}
+
+    def _get_sep_node(tex_node: Any) -> Any:
+        sep = sep_cache.get(tex_node.name)
+        if sep is None:
+            sep = _new_separate_color_node(nodes)
+            sep.location = (tex_node.location.x + 280.0, tex_node.location.y)
+            links.new(tex_node.outputs["Color"], sep.inputs[0])
+            sep_cache[tex_node.name] = sep
+        return sep
+
+    def _apply_invert(socket: Any, loc: Tuple[float, float]) -> Any:
+        inv = nodes.new("ShaderNodeMath")
+        inv.operation = "SUBTRACT"
+        inv.inputs[0].default_value = 1.0
+        inv.location = loc
+        links.new(socket, inv.inputs[1])
+        return inv.outputs[0]
+
+    tex_y = 300.0
+    for bmap in baked_maps:
+        img = asset_ctx.load_baked_map_image(bmap, fallback_name=bmap.get("name", "Baked Map"))
+        tex_node = nodes.new("ShaderNodeTexImage")
+        tex_node.label = bmap.get("name", "Baked Map")
+        tex_node.image = img
+        _safe_set_prop(tex_node, "interpolation", bmap.get("interpolation", "Linear"))
+        tex_node.location = (-480.0, tex_y)
+        tex_y -= 300.0
+
+        ch_slots = bmap.get("channels") or {}
+        r_slot = ch_slots.get("r") or {}
+        g_slot = ch_slots.get("g") or {}
+        b_slot = ch_slots.get("b") or {}
+        a_slot = ch_slots.get("a") or {}
+
+        # Detect full RGB (non-packed) channel sharing R/G/B.
+        is_full_rgb = (
+            bool(r_slot.get("channel"))
+            and r_slot.get("channel") == g_slot.get("channel") == b_slot.get("channel")
+            and int(r_slot.get("subchannel", 0)) == 0
+            and int(g_slot.get("subchannel", 1)) == 1
+            and int(b_slot.get("subchannel", 2)) == 2
+            and not r_slot.get("invert", False)
+            and not b_slot.get("invert", False)
+            and (
+                not g_slot.get("invert", False)
+                or r_slot.get("role") == "NORMAL"
+            )
+        )
+
+        if is_full_rgb:
+            role = r_slot.get("role", "OTHER")
+            if role not in ("NONE", "OTHER") and role not in role_sockets:
+                role_sockets[role] = tex_node.outputs["Color"]
+                role_meta[role] = bmap
+        else:
+            for idx, letter in enumerate(("r", "g", "b")):
+                slot = ch_slots.get(letter) or {}
+                role = slot.get("role", "NONE")
+                if role in ("NONE", "OTHER") or role in role_sockets:
+                    continue
+                sep = _get_sep_node(tex_node)
+                out_sock = sep.outputs[idx]
+                if slot.get("invert", False):
+                    out_sock = _apply_invert(
+                        out_sock,
+                        (sep.location.x + 170.0, sep.location.y - idx * 110.0),
+                    )
+                role_sockets[role] = out_sock
+                role_meta[role] = bmap
+
+        a_role = a_slot.get("role", "NONE")
+        if a_role not in ("NONE", "OTHER") and a_role not in role_sockets:
+            out_sock = tex_node.outputs["Alpha"]
+            if a_slot.get("invert", False):
+                out_sock = _apply_invert(
+                    out_sock,
+                    (tex_node.location.x + 280.0, tex_node.location.y - 160.0),
+                )
+            role_sockets[a_role] = out_sock
+            role_meta[a_role] = bmap
+
+    available_bsdf = {inp.name for inp in main_bsdf.inputs}
+
+    # Base Color (+ optional AO multiply).
+    color_sock = role_sockets.get("BASE_COLOR")
+    ao_sock = role_sockets.get("AO")
+    if color_sock and main_bsdf.inputs:
+        if ao_sock:
+            ao_mul = channel_common.simple_new_mix_node(mat.node_tree)
+            ao_mul.blend_type = "MULTIPLY"
+            ao_mul.label = get_addon_title() + " AO Multiply"
+            ao_mul.inputs[0].default_value = 1.0
+            ao_mul.location = (0.0, 220.0)
+            mix0, mix1, mix_out = get_mix_color_indices(ao_mul)
+            links.new(color_sock, ao_mul.inputs[mix0])
+            links.new(ao_sock, ao_mul.inputs[mix1])
+            links.new(ao_mul.outputs[mix_out], main_bsdf.inputs[0])
+        else:
+            links.new(color_sock, main_bsdf.inputs[0])
+
+    # Scalar & emissive PBR sockets.
+    for role, target_name in (
+        ("METALLIC", "Metallic"),
+        ("ROUGHNESS", "Roughness"),
+        ("EMISSIVE", "Emission Color"),
+        ("SPECULAR", "Specular IOR Level"),
+        ("COAT", "Coat Weight"),
+    ):
+        sock = role_sockets.get(role)
+        resolved = package_format.resolve_shader_socket_name(target_name, available_bsdf)
+        if sock and resolved:
+            links.new(sock, main_bsdf.inputs[resolved])
+            if role == "EMISSIVE" and "Emission Strength" in main_bsdf.inputs:
+                sinp = main_bsdf.inputs["Emission Strength"]
+                if not sinp.is_linked and sinp.default_value == 0.0:
+                    sinp.default_value = 1.0
+
+    # Alpha.
+    alpha_sock = role_sockets.get("ALPHA")
+    if alpha_sock:
+        if "Alpha" in main_bsdf.inputs:
+            links.new(alpha_sock, main_bsdf.inputs["Alpha"])
+        else:
+            mix_shader = nodes.new("ShaderNodeMixShader")
+            mix_shader.location = (390.0, 0.0)
+            transp = nodes.new("ShaderNodeBsdfTransparent")
+            transp.location = (200.0, 140.0)
+            mat_out.location = (600.0, 0.0)
+            links.new(alpha_sock, mix_shader.inputs[0])
+            links.new(transp.outputs[0], mix_shader.inputs[1])
+            links.new(main_bsdf.outputs[0], mix_shader.inputs[2])
+            links.new(mix_shader.outputs[0], mat_out.inputs[0])
+
+    # Normal (flip green if exported as DirectX so Blender renders OpenGL tangent normals).
+    normal_sock = role_sockets.get("NORMAL")
+    normal_resolved = package_format.resolve_shader_socket_name("Normal", available_bsdf)
+    if normal_sock and normal_resolved:
+        n_meta = role_meta.get("NORMAL") or {}
+        if n_meta.get("normal_convention") == "DIRECTX":
+            n_sep = _new_separate_color_node(nodes)
+            n_sep.location = (-160.0, -280.0)
+            n_inv = _apply_invert(n_sep.outputs[1], (-20.0, -320.0))
+            n_comb = _new_combine_color_node(nodes)
+            n_comb.location = (110.0, -280.0)
+            links.new(normal_sock, n_sep.inputs[0])
+            links.new(n_sep.outputs[0], n_comb.inputs[0])
+            links.new(n_inv, n_comb.inputs[1])
+            links.new(n_sep.outputs[2], n_comb.inputs[2])
+            normal_sock = n_comb.outputs[0]
+
+        nmap = nodes.new("ShaderNodeNormalMap")
+        nmap.location = (0.0, -240.0)
+        if n_meta.get("uv_map"):
+            nmap.uv_map = n_meta["uv_map"]
+        links.new(normal_sock, nmap.inputs["Color"])
+        links.new(nmap.outputs["Normal"], main_bsdf.inputs[normal_resolved])
+
+    # Height displacement (when material uses true displacement rather than bump-only).
+    height_sock = role_sockets.get("HEIGHT")
+    use_disp = any(c.get("target") == "DISPLACEMENT" for c in (shader_data.get("connections") or []))
+    if not use_disp:
+        for ch_desc in data.get("channels") or []:
+            if ch_desc.get("special_type") == "HEIGHT" and not ch_desc.get("use_height_as_bump", True):
+                use_disp = True
+                break
+    if height_sock and use_disp and "Displacement" in mat_out.inputs:
+        h_meta = role_meta.get("HEIGHT") or {}
+        disp = nodes.new("ShaderNodeDisplacement")
+        disp.location = (300.0, -260.0)
+        disp.inputs["Midlevel"].default_value = 0.5 if h_meta.get("height_normalize", True) else 0.0
+        max_h = h_meta.get("max_height")
+        disp.inputs["Scale"].default_value = float(max_h) if max_h is not None else 1.0
+        links.new(height_sock, disp.inputs["Height"])
+        links.new(disp.outputs[0], mat_out.inputs["Displacement"])
+
+    # Vector displacement.
+    vdisp_sock = role_sockets.get("VDISP")
+    if vdisp_sock and "Displacement" in mat_out.inputs and not mat_out.inputs["Displacement"].is_linked:
+        vdisp = nodes.new("ShaderNodeVectorDisplacement")
+        vdisp.location = (300.0, -340.0)
+        vdisp.inputs["Scale"].default_value = 1.0
+        links.new(vdisp_sock, vdisp.inputs["Vector"])
+        links.new(vdisp.outputs[0], mat_out.inputs["Displacement"])
+
+    obj = context.object if context else None
+    if assign_to_active_object and obj and obj.data and hasattr(obj.data, "materials"):
+        if len(obj.material_slots) > 0:
+            obj.material_slots[obj.active_material_index].material = mat
+        else:
+            obj.data.materials.append(mat)
+    else:
+        mat.use_fake_user = True
+
+    return mat, None, warnings
+
+
+def _restore_baked_maps_into_yp(
+    yp: Any,
+    baked_maps: List[Dict[str, Any]],
+    bt_map: Dict[str, str],
+    asset_ctx: AssetImportContext,
+    warnings: List[str],
+) -> bool:
+    """Restore bundled baked maps onto `yp.bake_targets` and enable `yp.use_baked`."""
+    tree = yp.id_data
+    restored_any = False
+
+    for bmap in baked_maps:
+        exp_bt_name = bmap.get("bake_target_name", "")
+        mapped_name = bt_map.get(exp_bt_name, exp_bt_name)
+        bt = yp.bake_targets.get(mapped_name) or yp.bake_targets.get(bmap.get("name", ""))
+        if not bt:
+            warnings.append(
+                f"Baked map '{bmap.get('name', 'Baked Map')}' could not be matched to a bake target."
+            )
+            continue
+
+        img = asset_ctx.load_baked_map_image(bmap, fallback_name=bt.name)
+        if not img:
+            continue
+        if hasattr(img, "y_bake_info"):
+            img.y_bake_info.is_baked = True
+            img.y_bake_info.is_baked_channel = True
+
+        bt_node = check_new_node(tree, bt, "baked_node", "ShaderNodeTexImage")
+        bt_node.image = img
+        _safe_set_prop(bt_node, "interpolation", bmap.get("interpolation", "Linear"))
+
+        max_height = bmap.get("max_height")
+        if max_height is not None:
+            max_node = check_new_node(tree, bt, "max_value_node", "ShaderNodeValue")
+            max_node.outputs[0].default_value = float(max_height)
+
+        restored_any = True
+
+    if restored_any:
+        BakeTarget.check_channel_bake_target_nodes(yp)
+        yp.use_baked = True
+
+    return restored_any
+
+
 def export_material_to_package(
     mat: Any,
     yp_node: Any,
@@ -2975,9 +3466,10 @@ def export_material_to_package(
     tags: Optional[List[str]] = None,
     license_id: str = "",
     include_baked_textures: bool = True,
+    include_baked_maps: bool = True,
     include_preview: bool = True,
 ) -> Tuple[str, Dict[str, Any], List[str]]:
-    """Export a full Ucupaint material (shader, channels, bake targets, layers, preview) to `.ucup`."""
+    """Export a full Ucupaint material (shader, channels, bake targets, layers, baked maps, preview) to `.ucup`."""
     if not mat:
         raise ValueError("Cannot export: no material provided.")
     if not yp_node or not yp_node.node_tree or not yp_node.node_tree.yp.is_ypaint_node:
@@ -3000,13 +3492,14 @@ def export_material_to_package(
             flat_entries.append((orig_idx, int(layer.parent_idx), layer_dict))
 
         nested_layers = package_format.build_layer_tree(flat_entries)
+        shader_data = _serialize_material_shader(mat, yp_node, yp)
 
         material_payload: Dict[str, Any] = {
             "name": mat.name,
             "tree_name": yp.id_data.name,
             "settings": _serialize_material_settings(mat),
             "yp": _serialize_yp_settings(yp),
-            "shader": _serialize_material_shader(mat, yp_node, yp),
+            "shader": shader_data,
             "bake_targets": _serialize_bake_targets(yp),
             "bake_target_global_settings": _serialize_bake_target_global_settings(yp),
         }
@@ -3017,6 +3510,17 @@ def export_material_to_package(
             "layers": nested_layers,
             "material": material_payload,
         }
+
+        baked_maps: List[Dict[str, Any]] = []
+        if include_baked_maps:
+            baked_maps = _serialize_baked_maps(yp, shader_data, asset_ctx)
+            if baked_maps:
+                data["baked_maps"] = baked_maps
+            else:
+                warnings.append(
+                    "Include Baked Maps was enabled, but no baked channel textures were found. "
+                    "Bake the Ucupaint node first to bundle baked maps."
+                )
 
         preview_bytes: Optional[bytes] = None
         if include_preview:
@@ -3033,6 +3537,7 @@ def export_material_to_package(
             license_id=license_id,
             tags=tags,
             preview=package_format.PREVIEW_FILENAME if preview_bytes is not None else None,
+            has_baked_maps=bool(baked_maps),
         )
 
         package_format.write_package_zip(
@@ -3054,12 +3559,23 @@ def import_material_from_package(
     import_blank_images: bool = False,
     rebake_bakeds: bool = False,
     set_new_decal_position: bool = True,
+    import_mode: str = IMPORT_MODE_LAYERS,
 ) -> Tuple[Any, Any, List[str]]:
-    """Import a full Ucupaint material from a `.ucup` package.
+    """Import a Ucupaint material from a `.ucup` package.
+
+    `import_mode` controls how packages with baked maps are loaded:
+      - `"LAYERS"`: load the full editable Ucupaint layer stack only (default).
+      - `"BAKED"`: create a lightweight material wired directly to the baked maps.
+      - `"BOTH"`: load all Ucupaint layers and restore the baked maps (`yp.use_baked = True`).
 
     By default the new material is created in `bpy.data.materials` with
     `use_fake_user = True` without modifying or assigning it to the active object.
     """
+    if import_mode not in _VALID_IMPORT_MODES:
+        raise ValueError(
+            f"Unsupported import_mode {import_mode!r} (expected one of {_VALID_IMPORT_MODES})."
+        )
+
     warnings: List[str] = []
     obj = context.object if context else None
 
@@ -3073,6 +3589,17 @@ def import_material_from_package(
             raise ValueError(
                 f"Package kind {manifest['kind']!r} is not a material package "
                 f"(expected {package_format.PACKAGE_KIND_MATERIAL!r})."
+            )
+
+        if import_mode == IMPORT_MODE_BAKED:
+            return _import_material_baked_only(
+                context=context,
+                manifest=manifest,
+                data=data,
+                extracted_files=extracted_files,
+                material_name=material_name,
+                assign_to_active_object=assign_to_active_object,
+                import_blank_images=import_blank_images,
             )
 
         mat_payload = data.get("material") or {}
@@ -3159,6 +3686,7 @@ def import_material_from_package(
                         new_ch.alpha_pair_name = mapped_pair
 
             # Recreate bake targets and remap channel references.
+            bt_map: Dict[str, str] = {}
             if has_exported_bts:
                 bt_map = _deserialize_bake_targets(yp, exported_bts, default_uv)
                 for bt in yp.bake_targets:
@@ -3228,9 +3756,20 @@ def import_material_from_package(
             yp.halt_update = True
             yp.halt_reconnect = True
 
+            # Optionally restore bundled baked maps before final IO rebuild.
+            if import_mode == IMPORT_MODE_BOTH and data.get("baked_maps"):
+                _restore_baked_maps_into_yp(
+                    yp=yp,
+                    baked_maps=data["baked_maps"],
+                    bt_map=bt_map,
+                    asset_ctx=asset_ctx,
+                    warnings=warnings,
+                )
+
             # Sync linear/modifier nodes and rebuild IO + connections cleanly.
             modifier_common.check_yp_modifier_linear_nodes(yp)
             check_yp_linear_nodes(yp)
+            check_uv_nodes(yp)
             check_all_channel_ios(yp, reconnect=True, yp_node=yp_node)
         finally:
             yp.halt_update = ori_halt_update
@@ -3487,6 +4026,12 @@ class YExportMaterialPackage(bpy.types.Operator, ExportHelper):
         default=True,
     )
 
+    include_baked_maps: BoolProperty(
+        name="Include Baked Maps",
+        description="Bundle baked bake-target channel maps in the .ucup archive (for UE5 / game engines or fast baked import in Blender)",
+        default=True,
+    )
+
     include_preview: BoolProperty(
         name="Include Preview Thumbnail",
         description="Render and bundle a preview.png thumbnail inside the package",
@@ -3530,6 +4075,7 @@ class YExportMaterialPackage(bpy.types.Operator, ExportHelper):
                 tags=tag_list,
                 license_id=self.license_id,
                 include_baked_textures=self.include_baked_textures,
+                include_baked_maps=self.include_baked_maps,
                 include_preview=self.include_preview,
             )
         except Exception as exc:
@@ -3585,6 +4131,17 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
         default=True,
     )
 
+    import_mode: EnumProperty(
+        name="Import Mode",
+        items=(
+            ("ASK", "Ask if Baked Maps Present", "Prompt when the package includes baked maps"),
+            ("BAKED", "Baked Maps Only", "Create a lightweight material using only the baked textures"),
+            ("LAYERS", "Ucupaint Layers Only", "Load the full editable Ucupaint layer stack"),
+            ("BOTH", "Both (Layers + Baked Maps)", "Load all Ucupaint layers and restore the baked maps"),
+        ),
+        default="ASK",
+    )
+
     @classmethod
     def poll(cls, context):
         return True
@@ -3592,6 +4149,88 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
     @classmethod
     def description(cls, context, properties):
         return get_operator_description(cls)
+
+    def execute(self, context):
+        if self.import_mode == "ASK":
+            try:
+                has_baked = package_format.package_has_baked_maps(self.filepath)
+            except Exception as exc:
+                traceback.print_exc()
+                self.report({"ERROR"}, f"Failed to inspect package: {exc}")
+                return {"CANCELLED"}
+            if has_baked:
+                bpy.ops.wm.y_import_material_baked_choice(
+                    "INVOKE_DEFAULT",
+                    filepath=self.filepath,
+                    material_name=self.material_name,
+                    assign_to_active_object=self.assign_to_active_object,
+                    import_blank_images=self.import_blank_images,
+                    rebake_bakeds=self.rebake_bakeds,
+                    set_new_decal_position=self.set_new_decal_position,
+                )
+                return {"FINISHED"}
+            resolved_mode = IMPORT_MODE_LAYERS
+        else:
+            resolved_mode = self.import_mode
+
+        try:
+            mat, _yp_node, warnings = import_material_from_package(
+                context=context,
+                filepath=self.filepath,
+                material_name=self.material_name,
+                assign_to_active_object=self.assign_to_active_object,
+                import_blank_images=self.import_blank_images,
+                rebake_bakeds=self.rebake_bakeds,
+                set_new_decal_position=self.set_new_decal_position,
+                import_mode=resolved_mode,
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Material import failed: {exc}")
+            return {"CANCELLED"}
+
+        for msg in warnings:
+            self.report({"WARNING"}, msg)
+        if self.assign_to_active_object:
+            self.report({"INFO"}, f"Imported and assigned material '{mat.name}'")
+        else:
+            self.report({"INFO"}, f"Imported material '{mat.name}' (available in material list)")
+        return {"FINISHED"}
+
+
+class YImportMaterialBakedChoice(bpy.types.Operator):
+    bl_idname = "wm.y_import_material_baked_choice"
+    bl_label = "Import .ucup Material with Baked Maps"
+    bl_description = "Choose whether to import baked maps, full Ucupaint layers, or both"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
+
+    filepath: StringProperty(options={"HIDDEN"})
+    material_name: StringProperty(options={"HIDDEN"}, default="")
+    assign_to_active_object: BoolProperty(options={"HIDDEN"}, default=False)
+    import_blank_images: BoolProperty(options={"HIDDEN"}, default=False)
+    rebake_bakeds: BoolProperty(options={"HIDDEN"}, default=False)
+    set_new_decal_position: BoolProperty(options={"HIDDEN"}, default=True)
+
+    import_mode: EnumProperty(
+        name="Import Option",
+        items=(
+            ("BAKED", "Use Baked Maps Only", "Create a lightweight Blender material wired directly to the baked textures"),
+            ("LAYERS", "Load Ucupaint Layers Only", "Load the full editable Ucupaint layer stack"),
+            ("BOTH", "Both (Layers + Baked Maps)", "Load all Ucupaint layers and restore the baked maps"),
+        ),
+        default="BOTH",
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=380)
+
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column(align=True)
+        col.label(text="This .ucup material contains baked maps.", icon="INFO")
+        col.label(text="How would you like to import it?")
+        layout.separator()
+        layout.prop(self, "import_mode", expand=True)
 
     def execute(self, context):
         try:
@@ -3603,6 +4242,7 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
                 import_blank_images=self.import_blank_images,
                 rebake_bakeds=self.rebake_bakeds,
                 set_new_decal_position=self.set_new_decal_position,
+                import_mode=self.import_mode,
             )
         except Exception as exc:
             traceback.print_exc()
@@ -3623,6 +4263,7 @@ classes = (
     YImportLayerPackage,
     YExportMaterialPackage,
     YImportMaterialPackage,
+    YImportMaterialBakedChoice,
 )
 
 
