@@ -271,5 +271,104 @@ class TestChannelMatching(unittest.TestCase):
         self.assertEqual([c["name"] for c in unmatched], ["Emission"])
 
 
+class TestMaterialPackageFormat(unittest.TestCase):
+    def _sample_material_data(self):
+        return {
+            "channels": [
+                {"name": "Color", "type": "RGB", "special_type": "NONE", "colorspace": "SRGB"},
+                {"name": "Metallic", "type": "VALUE", "special_type": "NONE", "colorspace": "LINEAR"},
+                {"name": "Roughness", "type": "VALUE", "special_type": "NONE", "colorspace": "LINEAR"},
+            ],
+            "assets": {},
+            "layers": [],
+            "material": {
+                "name": "Steel",
+                "tree_name": "Ucupaint Steel",
+                "settings": {"use_backface_culling": False},
+                "yp": {"use_linear_blending": True},
+                "shader": {
+                    "type": "BSDF_PRINCIPLED",
+                    "bl_idname": "ShaderNodeBsdfPrincipled",
+                    "properties": {},
+                    "inputs": {"IOR": 1.7, "Coat Weight": 0.6},
+                    "connections": [
+                        {"channel": "Color", "target": "SHADER_INPUT", "socket": "Base Color"},
+                        {"channel": "Metallic", "target": "SHADER_INPUT", "socket": "Metallic"},
+                        {"channel": "Roughness", "target": "SHADER_INPUT", "socket": "Roughness"},
+                    ],
+                },
+                "bake_targets": [
+                    {
+                        "name": "Steel ORM",
+                        "data_type": "IMAGE",
+                        "slots": {
+                            "r": {"channel_name": "Ambient Occlusion", "subchannel_index": "3"},
+                            "g": {"channel_name": "Roughness", "subchannel_index": "0"},
+                            "b": {"channel_name": "Metallic", "subchannel_index": "0"},
+                            "a": {"channel_name": "", "default_value": 1.0},
+                        },
+                    }
+                ],
+                "bake_target_global_settings": {"uv_map": "UVMap"},
+            },
+        }
+
+    def test_validate_material_data_valid_and_empty_layers(self):
+        pf.validate_material_data(self._sample_material_data())
+        pf.validate_material_data({"channels": [], "assets": {}, "layers": []})
+
+    def test_validate_material_data_errors(self):
+        bad_mat = self._sample_material_data()
+        bad_mat["material"] = "not-a-dict"
+        with self.assertRaises(ValueError):
+            pf.validate_material_data(bad_mat)
+
+        bad_conn = self._sample_material_data()
+        bad_conn["material"]["shader"]["connections"] = [{"channel": "Color"}]
+        with self.assertRaises(ValueError):
+            pf.validate_material_data(bad_conn)
+
+        bad_bt = self._sample_material_data()
+        bad_bt["material"]["bake_targets"] = [{"name": "   "}]
+        with self.assertRaises(ValueError):
+            pf.validate_material_data(bad_bt)
+
+    def test_material_zip_and_read_package_preview(self):
+        data = self._sample_material_data()
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-preview-data"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with_preview = os.path.join(tmp, "with_preview.ucup")
+            manifest_with = pf.build_manifest(
+                kind=pf.PACKAGE_KIND_MATERIAL,
+                name="Steel",
+                preview="preview.png",
+            )
+            pf.write_package_zip(with_preview, manifest_with, data, preview_bytes=png_bytes)
+            m, read_data, extracted = pf.read_package_zip(with_preview)
+            self.assertEqual(m["kind"], pf.PACKAGE_KIND_MATERIAL)
+            self.assertEqual(read_data, data)
+            self.assertEqual(extracted, {})
+            self.assertEqual(pf.read_package_preview(with_preview), png_bytes)
+
+            no_preview = os.path.join(tmp, "no_preview.ucup")
+            manifest_no = pf.build_manifest(kind=pf.PACKAGE_KIND_MATERIAL, name="Steel")
+            pf.write_package_zip(no_preview, manifest_no, data)
+            self.assertIsNone(pf.read_package_preview(no_preview))
+
+    def test_resolve_shader_socket_name_aliases(self):
+        bl4_sockets = {"Base Color", "Emission Color", "Coat Weight", "Specular IOR Level", "Transmission Weight"}
+        bl3_sockets = {"Base Color", "Emission", "Clearcoat", "Specular", "Transmission"}
+
+        self.assertEqual(pf.resolve_shader_socket_name("Emission", bl4_sockets), "Emission Color")
+        self.assertEqual(pf.resolve_shader_socket_name("Emission Color", bl3_sockets), "Emission")
+        self.assertEqual(pf.resolve_shader_socket_name("Clearcoat", bl4_sockets), "Coat Weight")
+        self.assertEqual(pf.resolve_shader_socket_name("Coat Weight", bl3_sockets), "Clearcoat")
+        self.assertEqual(pf.resolve_shader_socket_name("Specular", bl4_sockets), "Specular IOR Level")
+        self.assertEqual(pf.resolve_shader_socket_name("Transmission", bl4_sockets), "Transmission Weight")
+        self.assertEqual(pf.resolve_shader_socket_name("Base Color", bl4_sockets), "Base Color")
+        self.assertIsNone(pf.resolve_shader_socket_name("NonExistent Socket", bl4_sockets))
+
+
 if __name__ == "__main__":
     unittest.main()

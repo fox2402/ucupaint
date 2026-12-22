@@ -138,6 +138,7 @@ class TestPackageIORoundTrip(unittest.TestCase):
         custom_ch = channel_common.create_new_yp_channel(
             self.yp.id_data, "Custom Coat", "VALUE", non_color=True, enable=False
         )
+        _import_submodule("input_outputs").check_all_channel_ios(self.yp)
         bpy.ops.wm.y_new_layer(name="Coat Layer", type="COLOR", uv_map="UVMap")
         layer = self.yp.layers[0]
         c_idx = [i for i, c in enumerate(self.yp.channels) if c.name == custom_ch.name][0]
@@ -161,6 +162,290 @@ class TestPackageIORoundTrip(unittest.TestCase):
         )
         self.assertFalse(any("Custom Coat" in w for w in warnings_create))
         self.assertIn("Custom Coat", [c.name for c in self.yp.channels])
+
+
+@unittest.skipUnless(HAS_BPY, "Requires Blender bpy")
+class TestMaterialPackageRoundTrip(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = self._tmp.name
+        self._created_materials = []
+        self._orig_mat = bpy.context.object.active_material if bpy.context.object else None
+
+    def tearDown(self):
+        if bpy.context.object and self._orig_mat is not None:
+            try:
+                bpy.context.object.active_material = self._orig_mat
+            except Exception:
+                pass
+        try:
+            active_yp = _get_active_yp()
+            if active_yp is not None:
+                bpy.ops.wm.y_remove_yp_node()
+        except Exception:
+            pass
+        for mat in self._created_materials:
+            try:
+                if mat and mat.name in bpy.data.materials:
+                    # Also clean up its Ucupaint node group to avoid cluttering test runs.
+                    if mat.node_tree:
+                        for n in list(mat.node_tree.nodes):
+                            if n.type == "GROUP" and n.node_tree and n.node_tree.yp.is_ypaint_node:
+                                ng = n.node_tree
+                                bpy.data.materials.remove(mat, do_unlink=True)
+                                if ng.users == 0:
+                                    bpy.data.node_groups.remove(ng, do_unlink=True)
+                                mat = None
+                                break
+                    if mat is not None and mat.name in bpy.data.materials:
+                        bpy.data.materials.remove(mat, do_unlink=True)
+            except Exception:
+                pass
+        self._tmp.cleanup()
+
+    def _find_yp_node(self, mat):
+        for n in mat.node_tree.nodes:
+            if n.type == "GROUP" and n.node_tree and n.node_tree.yp.is_ypaint_node:
+                return n
+        return None
+
+    def _find_bsdf_node(self, mat, node_type):
+        common = _import_submodule("common")
+        output = common.get_material_output(mat)
+        if output:
+            bsdf = common.get_closest_bsdf_backward(output, [node_type])
+            if bsdf:
+                return bsdf
+        for n in mat.node_tree.nodes:
+            if n.type == node_type:
+                return n
+        return None
+
+    def test_material_principled_roundtrip_unassigned_with_preview_and_orm(self):
+        package_format = _import_submodule("package_format")
+        package_io = _import_submodule("package_io")
+        modifier_common = _import_submodule("modifier_common")
+        mask_common = _import_submodule("mask_common")
+        channel_common = _import_submodule("channel_common")
+
+        bpy.ops.wm.y_quick_ypaint_node_setup(
+            type="BSDF_PRINCIPLED",
+            enable_ao=True,
+            enable_alpha=True,
+            use_orm_bake_target=True,
+        )
+        mat = bpy.context.object.active_material
+        yp_node = self._find_yp_node(mat)
+        self.assertIsNotNone(yp_node)
+        yp = yp_node.node_tree.yp
+
+        bsdf = self._find_bsdf_node(mat, "BSDF_PRINCIPLED")
+        self.assertIsNotNone(bsdf)
+        bsdf.inputs["IOR"].default_value = 1.7
+        coat_key = "Coat Weight" if "Coat Weight" in bsdf.inputs else "Clearcoat"
+        bsdf.inputs[coat_key].default_value = 0.6
+
+        # Add a root channel modifier on Color (live enabled modifier reads/writes node socket).
+        color_ch = yp.channels.get("Color")
+        self.assertIsNotNone(color_ch)
+        root_mod = modifier_common.add_new_modifier(color_ch, "HUE_SATURATION")
+        root_mod.huesat_hue_val = 0.35
+        hs_node = yp.id_data.nodes.get(root_mod.huesat)
+        self.assertIsNotNone(hs_node)
+        hs_node.inputs["Hue"].default_value = 0.35
+
+        # Add a layer and procedural mask.
+        bpy.ops.wm.y_new_layer(name="Base Metal", type="COLOR", uv_map="UVMap")
+        layer = yp.layers[0]
+        mask_common.add_new_mask(layer, "Wear Mask", "NOISE", "Object", "UVMap")
+
+        pkg_path = os.path.join(self.tmp_dir, "principled_full.ucup")
+        out_path, manifest, warnings = package_io.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=pkg_path,
+            package_name="Full Principled",
+            author="Tester",
+            tags=["metal"],
+            include_preview=True,
+        )
+        self.assertTrue(os.path.isfile(out_path))
+        self.assertEqual(manifest["kind"], package_format.PACKAGE_KIND_MATERIAL)
+        self.assertEqual(manifest.get("preview"), "preview.png")
+
+        preview_bytes = package_format.read_package_preview(out_path)
+        self.assertIsNotNone(preview_bytes)
+        self.assertTrue(preview_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Ensure zero orphan preview datablocks leaked.
+        self.assertNotIn("__ucup_preview_scene__", bpy.data.scenes)
+        self.assertFalse(any(name.startswith("__ucup_preview_") for name in bpy.data.objects.keys()))
+        self.assertFalse(any(name.startswith("__ucup_preview_") for name in bpy.data.meshes.keys()))
+        self.assertFalse(any(name.startswith("__ucup_preview_") for name in bpy.data.cameras.keys()))
+        self.assertFalse(any(name.startswith("__ucup_preview_") for name in bpy.data.lights.keys()))
+        self.assertFalse(any(name.startswith("__ucup_preview_") for name in bpy.data.worlds.keys()))
+
+        orig_active_mat = bpy.context.object.active_material
+        imp_mat, imp_yp_node, imp_warnings = package_io.import_material_from_package(
+            context=bpy.context,
+            filepath=out_path,
+            material_name="Imported Full Principled",
+        )
+        self._created_materials.append(imp_mat)
+
+        # Default behavior: do NOT assign to active object, keep available via fake user.
+        self.assertEqual(bpy.context.object.active_material, orig_active_mat)
+        self.assertIn(imp_mat.name, bpy.data.materials)
+        self.assertTrue(imp_mat.use_fake_user)
+        self.assertIsNotNone(imp_yp_node)
+
+        imp_yp = imp_yp_node.node_tree.yp
+        imp_bsdf = self._find_bsdf_node(imp_mat, "BSDF_PRINCIPLED")
+        self.assertIsNotNone(imp_bsdf)
+        self.assertAlmostEqual(imp_bsdf.inputs["IOR"].default_value, 1.7, places=5)
+        self.assertAlmostEqual(imp_bsdf.inputs[coat_key].default_value, 0.6, places=5)
+
+        # AO Multiply node should be wired between yp_node Color & AO -> BSDF Base Color.
+        ao_node = imp_mat.node_tree.nodes.get(channel_common.AO_MULTIPLY)
+        self.assertIsNotNone(ao_node)
+        self.assertTrue(imp_bsdf.inputs["Base Color"].is_linked)
+        self.assertEqual(imp_bsdf.inputs["Base Color"].links[0].from_node, ao_node)
+
+        # Alpha wired to BSDF Alpha.
+        self.assertTrue(imp_bsdf.inputs["Alpha"].is_linked)
+        self.assertEqual(imp_bsdf.inputs["Alpha"].links[0].from_node, imp_yp_node)
+
+        # ORM bake target preserved with channel slots.
+        orm_bts = [bt for bt in imp_yp.bake_targets if "ORM" in bt.name]
+        self.assertEqual(len(orm_bts), 1)
+        orm = orm_bts[0]
+        self.assertEqual(orm.r.channel_name, "Ambient Occlusion")
+        self.assertEqual(orm.g.channel_name, "Roughness")
+        self.assertEqual(orm.b.channel_name, "Metallic")
+
+        # Root channel modifier preserved.
+        imp_color_ch = imp_yp.channels.get("Color")
+        self.assertEqual(len(imp_color_ch.modifiers), 1)
+        self.assertEqual(imp_color_ch.modifiers[0].type, "HUE_SATURATION")
+        self.assertAlmostEqual(imp_color_ch.modifiers[0].huesat_hue_val, 0.35, places=5)
+
+        # Layer and mask preserved.
+        self.assertEqual(len(imp_yp.layers), 1)
+        self.assertEqual(imp_yp.layers[0].name, "Base Metal")
+        self.assertEqual(len(imp_yp.layers[0].masks), 1)
+        self.assertEqual(imp_yp.layers[0].masks[0].type, "NOISE")
+
+    def test_material_diffuse_alpha_and_displacement_roundtrip(self):
+        package_io = _import_submodule("package_io")
+
+        bpy.ops.wm.y_quick_ypaint_node_setup(
+            type="BSDF_DIFFUSE",
+            enable_alpha=True,
+            enable_height=True,
+            enable_normal=False,
+        )
+        mat = bpy.context.object.active_material
+        yp_node = self._find_yp_node(mat)
+        yp = yp_node.node_tree.yp
+        height_ch = yp.channels.get("Height")
+        self.assertIsNotNone(height_ch)
+        height_ch.use_height_as_bump = False
+
+        pkg_path = os.path.join(self.tmp_dir, "diffuse_disp.ucup")
+        package_io.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=pkg_path,
+            include_preview=False,
+        )
+
+        imp_mat, _imp_yp_node, _warnings = package_io.import_material_from_package(
+            context=bpy.context,
+            filepath=pkg_path,
+            material_name="Imported Diffuse Disp",
+        )
+        self._created_materials.append(imp_mat)
+
+        self.assertIsNotNone(self._find_bsdf_node(imp_mat, "BSDF_DIFFUSE"))
+        mix_shaders = [n for n in imp_mat.node_tree.nodes if n.type == "MIX_SHADER"]
+        transp = [n for n in imp_mat.node_tree.nodes if n.type == "BSDF_TRANSPARENT"]
+        self.assertTrue(len(mix_shaders) >= 1)
+        self.assertTrue(len(transp) >= 1)
+
+        disp_nodes = [n for n in imp_mat.node_tree.nodes if n.type == "DISPLACEMENT"]
+        self.assertEqual(len(disp_nodes), 1)
+        mat_out = next(n for n in imp_mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL")
+        self.assertTrue(mat_out.inputs["Displacement"].is_linked)
+        self.assertEqual(mat_out.inputs["Displacement"].links[0].from_node, disp_nodes[0])
+
+    def test_material_empty_layers_and_kind_interop(self):
+        package_io = _import_submodule("package_io")
+
+        bpy.ops.wm.y_quick_ypaint_node_setup(type="BSDF_PRINCIPLED")
+        mat = bpy.context.object.active_material
+        yp_node = self._find_yp_node(mat)
+        yp = yp_node.node_tree.yp
+        self.assertEqual(len(yp.layers), 0)
+
+        empty_pkg = os.path.join(self.tmp_dir, "empty_mat.ucup")
+        package_io.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=empty_pkg,
+            include_preview=False,
+        )
+        imp_mat, imp_yp_node, _warnings = package_io.import_material_from_package(
+            context=bpy.context,
+            filepath=empty_pkg,
+            material_name="Imported Empty Mat",
+        )
+        self._created_materials.append(imp_mat)
+        self.assertEqual(len(imp_yp_node.node_tree.yp.layers), 0)
+        self.assertGreater(len(imp_yp_node.node_tree.yp.channels), 0)
+
+        # Layer group package must be rejected by import_material_from_package.
+        bpy.ops.wm.y_new_layer(name="Interop Layer", type="COLOR", uv_map="UVMap")
+        lg_pkg = os.path.join(self.tmp_dir, "only_layer.ucup")
+        package_io.export_layers_to_package(yp, lg_pkg, layer_name="Interop Layer")
+        with self.assertRaises(ValueError):
+            package_io.import_material_from_package(context=bpy.context, filepath=lg_pkg)
+
+        # Material package with layers can still be imported as layers into an existing yp node.
+        mat_with_layer_pkg = os.path.join(self.tmp_dir, "mat_with_layer.ucup")
+        package_io.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=mat_with_layer_pkg,
+            include_preview=False,
+        )
+        imported_layers, _w = package_io.import_layers_from_package(
+            bpy.context, yp, mat_with_layer_pkg
+        )
+        self.assertEqual(len(imported_layers), 1)
+        self.assertEqual(imported_layers[0].type, "COLOR")
+
+    def test_material_import_assign_to_active_object(self):
+        package_io = _import_submodule("package_io")
+
+        bpy.ops.wm.y_quick_ypaint_node_setup(type="BSDF_PRINCIPLED")
+        mat = bpy.context.object.active_material
+        yp_node = self._find_yp_node(mat)
+
+        pkg_path = os.path.join(self.tmp_dir, "assign_mat.ucup")
+        package_io.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=pkg_path,
+            include_preview=False,
+        )
+        imp_mat, _imp_yp_node, _warnings = package_io.import_material_from_package(
+            context=bpy.context,
+            filepath=pkg_path,
+            material_name="Assigned Imported Mat",
+            assign_to_active_object=True,
+        )
+        self._created_materials.append(imp_mat)
+        self.assertEqual(bpy.context.object.active_material, imp_mat)
 
 
 if __name__ == "__main__":
