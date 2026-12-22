@@ -1,0 +1,23 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "Ucupaint Importer",
+	"Description": "Imports Ucupaint .ucup material packages, configures baked PBR textures, and builds Unreal Engine 5 materials in one click.",
+	"Category": "Editor",
+	"CreatedBy": "Ucupaint",
+	"CreatedByURL": "https://github.com/ucupumar/ucupaint",
+	"CanContainContent": true,
+	"IsBetaVersion": true,
+	"Installed": false,
+	"Plugins": [
+		{
+			"Name": "PythonScriptPlugin",
+			"Enabled": true
+		},
+		{
+			"Name": "EditorScriptingUtilities",
+			"Enabled": true
+		}
+	]
+}
