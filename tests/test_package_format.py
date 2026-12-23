@@ -113,8 +113,9 @@ class TestPackageZipRoundTrip(unittest.TestCase):
         preview = b"preview-bytes"
 
         with tempfile.TemporaryDirectory() as tmp:
-            pkg_path = os.path.join(tmp, "test.ucup")
+            pkg_path = os.path.join(tmp, "test.bmat")
             extract_dir = os.path.join(tmp, "extracted")
+            self.assertEqual(pf.PACKAGE_EXTENSION, ".bmat")
             pf.write_package_zip(
                 pkg_path,
                 manifest=manifest,
@@ -141,7 +142,7 @@ class TestPackageZipRoundTrip(unittest.TestCase):
 
     def test_read_rejects_zip_slip(self):
         with tempfile.TemporaryDirectory() as tmp:
-            evil_zip = os.path.join(tmp, "evil.ucup")
+            evil_zip = os.path.join(tmp, "evil.bmat")
             with zipfile.ZipFile(evil_zip, "w") as zf:
                 zf.writestr(
                     "manifest.json",
@@ -164,7 +165,7 @@ class TestPackageZipRoundTrip(unittest.TestCase):
 
     def test_read_rejects_incompatible_major_version(self):
         with tempfile.TemporaryDirectory() as tmp:
-            pkg_path = os.path.join(tmp, "future.ucup")
+            pkg_path = os.path.join(tmp, "future.bmat")
             with zipfile.ZipFile(pkg_path, "w") as zf:
                 zf.writestr(
                     "manifest.json",
@@ -338,7 +339,7 @@ class TestMaterialPackageFormat(unittest.TestCase):
         png_bytes = b"\x89PNG\r\n\x1a\nfake-preview-data"
 
         with tempfile.TemporaryDirectory() as tmp:
-            with_preview = os.path.join(tmp, "with_preview.ucup")
+            with_preview = os.path.join(tmp, "with_preview.bmat")
             manifest_with = pf.build_manifest(
                 kind=pf.PACKAGE_KIND_MATERIAL,
                 name="Steel",
@@ -351,7 +352,7 @@ class TestMaterialPackageFormat(unittest.TestCase):
             self.assertEqual(extracted, {})
             self.assertEqual(pf.read_package_preview(with_preview), png_bytes)
 
-            no_preview = os.path.join(tmp, "no_preview.ucup")
+            no_preview = os.path.join(tmp, "no_preview.bmat")
             manifest_no = pf.build_manifest(kind=pf.PACKAGE_KIND_MATERIAL, name="Steel")
             pf.write_package_zip(no_preview, manifest_no, data)
             self.assertIsNone(pf.read_package_preview(no_preview))
@@ -402,7 +403,7 @@ class TestMaterialPackageFormat(unittest.TestCase):
         pf.validate_material_data(data)
 
         with tempfile.TemporaryDirectory() as tmp:
-            pkg_with = os.path.join(tmp, "with_baked.ucup")
+            pkg_with = os.path.join(tmp, "with_baked.bmat")
             manifest_with = pf.build_manifest(
                 kind=pf.PACKAGE_KIND_MATERIAL,
                 name="Steel",
@@ -420,12 +421,12 @@ class TestMaterialPackageFormat(unittest.TestCase):
             self.assertIn("baked/baked_001_color.png", extracted)
 
             # Fallback inspection when manifest lacks has_baked_maps hint.
-            pkg_fallback = os.path.join(tmp, "fallback.ucup")
+            pkg_fallback = os.path.join(tmp, "fallback.bmat")
             manifest_no_hint = pf.build_manifest(kind=pf.PACKAGE_KIND_MATERIAL, name="Steel")
             pf.write_package_zip(pkg_fallback, manifest_no_hint, data)
             self.assertTrue(pf.package_has_baked_maps(pkg_fallback))
 
-            pkg_empty = os.path.join(tmp, "empty_baked.ucup")
+            pkg_empty = os.path.join(tmp, "empty_baked.bmat")
             manifest_false = pf.build_manifest(kind=pf.PACKAGE_KIND_MATERIAL, name="Steel", has_baked_maps=False)
             pf.write_package_zip(pkg_empty, manifest_false, self._sample_material_data())
             self.assertFalse(pf.package_has_baked_maps(pkg_empty))

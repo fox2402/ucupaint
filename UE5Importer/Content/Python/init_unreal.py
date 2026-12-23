@@ -8,16 +8,16 @@ def _register_menus():
     if not menus:
         return
 
-    # 1. Level Editor main menu: Tools -> Import Ucupaint Material (.ucup)...
+    # 1. Level Editor main menu: Tools -> Import Ucupaint Material (.bmat)...
     tools_menu = menus.extend_menu("LevelEditor.MainMenu.Tools")
     if tools_menu is not None:
         tools_entry = unreal.ToolMenuEntry(
             name="UcupaintImporter.ToolsImport",
             type=unreal.MultiBlockType.MENU_ENTRY,
         )
-        tools_entry.set_label("Import Ucupaint Material (.ucup)...")
+        tools_entry.set_label("Import Ucupaint Material (.bmat)...")
         tools_entry.set_tool_tip(
-            "Import a Ucupaint .ucup material package, its baked PBR textures, and build a UE5 Material."
+            "Import a Ucupaint .bmat material package, its baked PBR textures, and build a UE5 Material."
         )
         tools_entry.set_string_command(
             type=unreal.ToolMenuStringCommandType.PYTHON,
@@ -26,16 +26,16 @@ def _register_menus():
         )
         tools_menu.add_menu_entry("Tools", tools_entry)
 
-    # 2. Content Browser folder context menu: Import Ucupaint Material (.ucup)...
+    # 2. Content Browser folder context menu: Import Ucupaint Material (.bmat)...
     folder_menu = menus.extend_menu("ContentBrowser.FolderContextMenu")
     if folder_menu is not None:
         folder_entry = unreal.ToolMenuEntry(
             name="UcupaintImporter.FolderImport",
             type=unreal.MultiBlockType.MENU_ENTRY,
         )
-        folder_entry.set_label("Import Ucupaint Material (.ucup)...")
+        folder_entry.set_label("Import Ucupaint Material (.bmat)...")
         folder_entry.set_tool_tip(
-            "Import a Ucupaint .ucup material package into the selected Content Browser folder."
+            "Import a Ucupaint .bmat material package into the selected Content Browser folder."
         )
         folder_entry.set_string_command(
             type=unreal.ToolMenuStringCommandType.PYTHON,

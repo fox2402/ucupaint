@@ -1,6 +1,6 @@
-# `.ucup` Package Format Specification (v1.0.0)
+# `.bmat` Package Format Specification (v1.0.0)
 
-The `.ucup` format is Ucupaint's portable ZIP-based archive format for exporting, sharing, and importing **layer groups**, **full editable materials**, and **baked PBR material maps** across Blender scenes and external game engines (Unreal Engine 5, Godot 4).
+The `.bmat` format is Ucupaint's portable ZIP-based archive format for exporting, sharing, and importing **layer groups**, **full editable materials**, and **baked PBR material maps** across Blender scenes and external game engines (Unreal Engine 5, Godot 4).
 
 This document reflects the implementation in [package_format.py](package_format.py), [package_io.py](package_io.py), [UE5Importer/](UE5Importer/), and [GodotImporter/](GodotImporter/).
 
@@ -8,15 +8,15 @@ This document reflects the implementation in [package_format.py](package_format.
 
 ## 1. Overview & Container Format
 
-- **File extension**: `.ucup`
+- **File extension**: `.bmat`
 - **Container**: Standard ZIP archive compressed with `ZIP_DEFLATED`.
 - **Text encoding**: All JSON files are UTF-8 encoded (`ensure_ascii=False`).
-- **Pure-Python reader/writer**: [package_format.py](package_format.py) has zero `bpy` dependencies, so external tools and engine plugins can inspect, validate, and extract `.ucup` archives without Blender.
+- **Pure-Python reader/writer**: [package_format.py](package_format.py) has zero `bpy` dependencies, so external tools and engine plugins can inspect, validate, and extract `.bmat` archives without Blender.
 
 ### Canonical Archive Layout
 
 ```text
-example.ucup (ZIP)
+example.bmat (ZIP)
 ├── manifest.json                 # Required: package metadata, kind, version, entry path
 ├── data.json                     # Required (or path set by manifest.entry): main payload
 ├── preview.png                   # Optional: thumbnail rendered from the material
@@ -69,7 +69,7 @@ Every archive member path (`manifest.entry`, `manifest.preview`, `assets[*].file
 
 ## 3. `manifest.json` Schema
 
-Required at the root of every `.ucup` archive.
+Required at the root of every `.bmat` archive.
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|

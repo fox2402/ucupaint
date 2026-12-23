@@ -1203,9 +1203,17 @@ def draw_main_ui(context, layout):
         return
 
     if not node:
-        #layout.label(text="No active " + get_addon_title() + " node!", icon='ERROR')
+        from . import package_bank
+        proxy_ucup = package_bank.resolve_proxy_material_ucup_path(mat) if mat else None
+        if proxy_ucup:
+            box = layout.box()
+            box.label(
+                text='Bank Proxy: ' + str(mat.get('ucup_name', mat.name)),
+                icon='ASSET_MANAGER',
+            )
+            box.operator('wm.y_hydrate_ucup_proxy_material', text='Load Full Material (.bmat)', icon='IMPORT')
         layout.operator("wm.y_quick_ypaint_node_setup", icon_value=lib.get_icon('nodetree'))
-        layout.operator("wm.y_import_material_package", text='Import Material (.ucup)...', icon='IMPORT')
+        layout.operator("wm.y_import_material_package", text='Import Material (.bmat)...', icon='IMPORT')
 
         return
 
@@ -6287,13 +6295,49 @@ def draw_yp_asset_browser_menu(self, context):
 
     assets = context.selected_assets if is_bl_newer_than(4) else context.selected_asset_files
 
+    from . import package_bank
+    ucup_entry = None
+    for asset in assets:
+        entry = package_bank.resolve_asset_browser_ucup_entry(asset)
+        if entry is not None:
+            ucup_entry = entry
+            break
+
+    obj = context.object
+    if ucup_entry is not None:
+        self.layout.separator()
+        col = self.layout.column()
+        col.label(text=get_addon_title() + ' (.bmat): ' + ucup_entry['name'], icon_value=lib.get_icon('nodetree'))
+        if ucup_entry['kind'] == 'material':
+            op = col.operator('wm.y_import_material_package', text='Import Material (.bmat)', icon='IMPORT')
+            op.filepath = ucup_entry['filepath']
+            op.assign_to_active_object = False
+            op.import_mode = 'ASK'
+            op.skip_bank_prompt = True
+
+            if obj and obj.data and hasattr(obj.data, 'materials'):
+                op_assign = col.operator('wm.y_import_material_package', text='Import & Assign Material (.bmat)', icon='MATERIAL')
+                op_assign.filepath = ucup_entry['filepath']
+                op_assign.assign_to_active_object = True
+                op_assign.import_mode = 'ASK'
+                op_assign.skip_bank_prompt = True
+
+            if obj and get_active_ypaint_node() is not None:
+                op_layers = col.operator('wm.y_import_layer_package', text='Import Layers into Active Node (.bmat)', icon='RENDERLAYERS')
+                op_layers.filepath = ucup_entry['filepath']
+                op_layers.skip_bank_prompt = True
+        elif ucup_entry['kind'] == 'layer_group':
+            if obj and get_active_ypaint_node() is not None:
+                op_layers = col.operator('wm.y_import_layer_package', text='Import Layer / Group (.bmat)', icon='RENDERLAYERS')
+                op_layers.filepath = ucup_entry['filepath']
+                op_layers.skip_bank_prompt = True
+        return
+
     mat_asset = None
     for asset in assets:
         if asset.id_type == 'MATERIAL':
             mat_asset = asset
             break
-
-    obj = context.object
 
     if mat_asset and obj:
         self.layout.separator()
@@ -6549,8 +6593,8 @@ class YPaintSpecialMenu(bpy.types.Menu):
 
         col.separator()
 
-        col.operator('wm.y_export_material_package', text='Export Material (.ucup)...', icon='EXPORT')
-        col.operator('wm.y_import_material_package', text='Import Material (.ucup)...', icon='IMPORT')
+        col.operator('wm.y_export_material_package', text='Export Material (.bmat)...', icon='EXPORT')
+        col.operator('wm.y_import_material_package', text='Import Material (.bmat)...', icon='IMPORT')
 
         col.separator()
 
@@ -7369,9 +7413,9 @@ class YLayerListSpecialMenu(bpy.types.Menu):
 
         col.separator()
 
-        col.operator('wm.y_export_layer_package', text='Export Layer / Group (.ucup)...', icon='EXPORT').export_scope = 'ACTIVE'
-        col.operator('wm.y_export_layer_package', text='Export All Layers (.ucup)...', icon='EXPORT').export_scope = 'ALL'
-        col.operator('wm.y_import_layer_package', text='Import Layer / Group (.ucup)...', icon='IMPORT')
+        col.operator('wm.y_export_layer_package', text='Export Layer / Group (.bmat)...', icon='EXPORT').export_scope = 'ACTIVE'
+        col.operator('wm.y_export_layer_package', text='Export All Layers (.bmat)...', icon='EXPORT').export_scope = 'ALL'
+        col.operator('wm.y_import_layer_package', text='Import Layer / Group (.bmat)...', icon='IMPORT')
 
         col.separator()
         col.operator('wm.y_rebake_baked_images', text='Rebake All Baked Images', icon_value=lib.get_icon('bake'))
@@ -7922,8 +7966,8 @@ class YMaterialSpecialMenu(bpy.types.Menu):
         col.operator('wm.y_select_all_material_polygons', icon='FACESEL')
         col.operator('wm.y_rename_uv_using_the_same_material', icon='GROUP_UVS')
         col.separator()
-        col.operator('wm.y_export_material_package', text='Export Material (.ucup)...', icon='EXPORT')
-        col.operator('wm.y_import_material_package', text='Import Material (.ucup)...', icon='IMPORT')
+        col.operator('wm.y_export_material_package', text='Export Material (.bmat)...', icon='EXPORT')
+        col.operator('wm.y_import_material_package', text='Import Material (.bmat)...', icon='IMPORT')
 
 class YReplaceChannelOverrideMenu(bpy.types.Menu):
     bl_idname = "NODE_MT_y_replace_channel_override_menu"
@@ -9298,10 +9342,45 @@ def register_new_entity_menus():
 def unregister_new_entity_menus():
     for menu in new_entity_menus: bpy.utils.unregister_class(menu)
 
+class VIEW3D_PT_YPaint_package_bank_ui(bpy.types.Panel):
+    bl_label = 'Asset Bank'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = get_addon_title()
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.render.engine in {'CYCLES', 'BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT', 'HYDRA_STORM'}
+
+    def draw(self, context):
+        from . import package_bank
+        package_bank.draw_package_bank_ui(context, self.layout)
+
+class NODE_PT_YPaint_package_bank_ui(bpy.types.Panel):
+    bl_label = 'Asset Bank'
+    bl_space_type = 'NODE_EDITOR'
+    bl_region_type = 'UI'
+    bl_category = get_addon_title()
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.space_data.tree_type == 'ShaderNodeTree'
+            and getattr(context.space_data, 'shader_type', 'OBJECT') == 'OBJECT'
+            and context.scene.render.engine in {'CYCLES', 'BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT', 'HYDRA_STORM'}
+        )
+
+    def draw(self, context):
+        from . import package_bank
+        package_bank.draw_package_bank_ui(context, self.layout)
+
 panels = [
     VIEW3D_PT_YPaint_about_ui,
     VIEW3D_PT_YPaint_obj_mat_settings_ui,
     VIEW3D_PT_YPaint_main_ui,
+    VIEW3D_PT_YPaint_package_bank_ui,
     VIEW3D_PT_YPaint_channel_settings_ui,
     VIEW3D_PT_YPaint_bake_target_settings_ui,
     #VIEW3D_PT_YPaint_stats_ui,
@@ -9309,6 +9388,7 @@ panels = [
 
     NODE_PT_YPaint_about_ui,
     NODE_PT_YPaint_main_ui,
+    NODE_PT_YPaint_package_bank_ui,
     NODE_PT_YPaint_channel_settings_ui,
     NODE_PT_YPaint_bake_target_settings_ui,
 ]

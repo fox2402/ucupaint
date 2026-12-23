@@ -1,6 +1,6 @@
 # Ucupaint Importer for Unreal Engine 5
 
-A lightweight, pure-Python Unreal Engine 5 Editor plugin that reads a `.ucup` material package exported from Ucupaint, imports its bundled baked PBR textures with proper compression / sRGB / normal-map settings, and builds a wired UE5 Material in one click.
+A lightweight, pure-Python Unreal Engine 5 Editor plugin that reads a `.bmat` material package exported from Ucupaint, imports its bundled baked PBR textures with proper compression / sRGB / normal-map settings, and builds a wired UE5 Material in one click.
 
 No C++ compiler or Visual Studio build is required.
 
@@ -19,25 +19,25 @@ No C++ compiler or Visual Studio build is required.
 
 ## Exporting from Blender (Ucupaint)
 1. Bake your Ucupaint node so its bake targets have generated textures (`baked_node`).
-2. Run **Export Material (.ucup)...** from the Ucupaint or Material menu.
+2. Run **Export Material (.bmat)...** from the Ucupaint or Material menu.
 3. Make sure **Include Baked Maps** is checked.
 
 ## Importing in Unreal Engine 5
-- **Main Menu**: `Tools → Import Ucupaint Material (.ucup)...`
-- **Content Browser**: Right-click any folder → `Import Ucupaint Material (.ucup)...`
+- **Main Menu**: `Tools → Import Ucupaint Material (.bmat)...`
+- **Content Browser**: Right-click any folder → `Import Ucupaint Material (.bmat)...`
 - **Python Console / Scripting**:
   ```python
   import ucup_importer
 
   # Standalone Material (M_<Name>) + Textures (T_<Name>_<Map>)
   ucup_importer.import_ucup_material(
-      r"C:\path\to\Material.ucup",
+      r"C:\path\to\Material.bmat",
       dest_folder="/Game/Materials",
   )
 
   # Optional: create a Material Instance Constant from a master material
   ucup_importer.import_ucup_material(
-      r"C:\path\to\Material.ucup",
+      r"C:\path\to\Material.bmat",
       dest_folder="/Game/Materials",
       master_material_path="/Game/Materials/M_Ucupaint_Master",
   )

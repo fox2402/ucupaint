@@ -1,4 +1,4 @@
-"""Export and import Ucupaint layers, layer groups, and materials using `.ucup` packages."""
+"""Export and import Ucupaint layers, layer groups, and materials using `.bmat` packages."""
 
 from __future__ import annotations
 
@@ -2673,8 +2673,9 @@ def export_layers_to_package(
     tags: Optional[List[str]] = None,
     license_id: str = "",
     include_baked_textures: bool = True,
+    preview_bytes: Optional[bytes] = None,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Export the active layer/group (or all layers) to a `.ucup` archive."""
+    """Export the active layer/group (or all layers) to a `.bmat` archive."""
     if len(yp.layers) == 0:
         raise ValueError("Cannot export: there are no layers in this Ucupaint node.")
 
@@ -2717,6 +2718,7 @@ def export_layers_to_package(
             author=author,
             license_id=license_id,
             tags=tags,
+            preview=package_format.PREVIEW_FILENAME if preview_bytes is not None else None,
         )
 
         package_format.write_package_zip(
@@ -2724,6 +2726,7 @@ def export_layers_to_package(
             manifest=manifest,
             data=data,
             file_paths=asset_ctx.file_paths,
+            preview_bytes=preview_bytes,
         )
 
     return filepath, manifest
@@ -2983,7 +2986,7 @@ def import_layers_from_package(
     rebake_bakeds: bool = False,
     set_new_decal_position: bool = True,
 ) -> Tuple[List[Any], List[str]]:
-    """Import layers or a layer group from a `.ucup` archive into `yp`."""
+    """Import layers or a layer group from a `.bmat` archive into `yp`."""
     warnings: List[str] = []
     tree = yp.id_data
     obj = context.object
@@ -3176,7 +3179,7 @@ def _import_material_baked_only(
     warnings: List[str] = []
     baked_maps = data.get("baked_maps") or []
     if not baked_maps:
-        raise ValueError("This .ucup package does not contain baked maps.")
+        raise ValueError("This .bmat package does not contain baked maps.")
 
     mat_payload = data.get("material") or {}
     shader_data = mat_payload.get("shader") or {}
@@ -3469,7 +3472,7 @@ def export_material_to_package(
     include_baked_maps: bool = True,
     include_preview: bool = True,
 ) -> Tuple[str, Dict[str, Any], List[str]]:
-    """Export a full Ucupaint material (shader, channels, bake targets, layers, baked maps, preview) to `.ucup`."""
+    """Export a full Ucupaint material (shader, channels, bake targets, layers, baked maps, preview) to `.bmat`."""
     if not mat:
         raise ValueError("Cannot export: no material provided.")
     if not yp_node or not yp_node.node_tree or not yp_node.node_tree.yp.is_ypaint_node:
@@ -3561,7 +3564,7 @@ def import_material_from_package(
     set_new_decal_position: bool = True,
     import_mode: str = IMPORT_MODE_LAYERS,
 ) -> Tuple[Any, Any, List[str]]:
-    """Import a Ucupaint material from a `.ucup` package.
+    """Import a Ucupaint material from a `.bmat` package.
 
     `import_mode` controls how packages with baked maps are loaded:
       - `"LAYERS"`: load the full editable Ucupaint layer stack only (default).
@@ -3810,8 +3813,8 @@ def import_material_from_package(
 
 class YExportLayerPackage(bpy.types.Operator, ExportHelper):
     bl_idname = "wm.y_export_layer_package"
-    bl_label = "Export Layer / Group (.ucup)"
-    bl_description = "Export active layer, layer group, or all layers as a portable .ucup package"
+    bl_label = "Export Layer / Group (.bmat)"
+    bl_description = "Export active layer, layer group, or all layers as a portable .bmat package"
     bl_options = {"REGISTER"}
 
     filename_ext = package_format.PACKAGE_EXTENSION
@@ -3914,8 +3917,8 @@ class YExportLayerPackage(bpy.types.Operator, ExportHelper):
 
 class YImportLayerPackage(bpy.types.Operator, ImportHelper):
     bl_idname = "wm.y_import_layer_package"
-    bl_label = "Import Layer / Group (.ucup)"
-    bl_description = "Import layers or a layer group from a .ucup package into the active Ucupaint node"
+    bl_label = "Import Layer / Group (.bmat)"
+    bl_description = "Import layers or a layer group from a .bmat package into the active Ucupaint node"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = package_format.PACKAGE_EXTENSION
@@ -3948,6 +3951,12 @@ class YImportLayerPackage(bpy.types.Operator, ImportHelper):
         default=True,
     )
 
+    skip_bank_prompt: BoolProperty(
+        name="Skip Bank Prompt",
+        default=False,
+        options={"HIDDEN"},
+    )
+
     @classmethod
     def poll(cls, context):
         return context.object is not None and get_active_ypaint_node() is not None
@@ -3961,6 +3970,25 @@ class YImportLayerPackage(bpy.types.Operator, ImportHelper):
         if not node:
             self.report({"ERROR"}, "No active " + get_addon_title() + " node!")
             return {"CANCELLED"}
+
+        from . import package_bank
+
+        needs_bank_prompt = (
+            not self.skip_bank_prompt
+            and not package_bank.is_path_inside_bank(
+                self.filepath, package_bank.get_bank_directory(create=False)
+            )
+        )
+        if needs_bank_prompt:
+            bpy.ops.wm.y_import_layer_bank_choice(
+                "INVOKE_DEFAULT",
+                filepath=self.filepath,
+                create_missing_channels=self.create_missing_channels,
+                import_blank_images=self.import_blank_images,
+                rebake_bakeds=self.rebake_bakeds,
+                set_new_decal_position=self.set_new_decal_position,
+            )
+            return {"FINISHED"}
 
         yp = node.node_tree.yp
         try:
@@ -3986,8 +4014,8 @@ class YImportLayerPackage(bpy.types.Operator, ImportHelper):
 
 class YExportMaterialPackage(bpy.types.Operator, ExportHelper):
     bl_idname = "wm.y_export_material_package"
-    bl_label = "Export Material (.ucup)"
-    bl_description = "Export the active material with its Ucupaint shader, channels, bake targets, layers, and preview as a .ucup package"
+    bl_label = "Export Material (.bmat)"
+    bl_description = "Export the active material with its Ucupaint shader, channels, bake targets, layers, and preview as a .bmat package"
     bl_options = {"REGISTER"}
 
     filename_ext = package_format.PACKAGE_EXTENSION
@@ -4028,7 +4056,7 @@ class YExportMaterialPackage(bpy.types.Operator, ExportHelper):
 
     include_baked_maps: BoolProperty(
         name="Include Baked Maps",
-        description="Bundle baked bake-target channel maps in the .ucup archive (for UE5 / game engines or fast baked import in Blender)",
+        description="Bundle baked bake-target channel maps in the .bmat archive (for UE5 / game engines or fast baked import in Blender)",
         default=True,
     )
 
@@ -4091,8 +4119,8 @@ class YExportMaterialPackage(bpy.types.Operator, ExportHelper):
 
 class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
     bl_idname = "wm.y_import_material_package"
-    bl_label = "Import Material (.ucup)"
-    bl_description = "Import a Ucupaint material from a .ucup package into the current blend file"
+    bl_label = "Import Material (.bmat)"
+    bl_description = "Import a Ucupaint material from a .bmat package into the current blend file"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = package_format.PACKAGE_EXTENSION
@@ -4142,6 +4170,12 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
         default="ASK",
     )
 
+    skip_bank_prompt: BoolProperty(
+        name="Skip Bank Prompt",
+        default=False,
+        options={"HIDDEN"},
+    )
+
     @classmethod
     def poll(cls, context):
         return True
@@ -4151,6 +4185,8 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
         return get_operator_description(cls)
 
     def execute(self, context):
+        from . import package_bank
+
         if self.import_mode == "ASK":
             try:
                 has_baked = package_format.package_has_baked_maps(self.filepath)
@@ -4158,7 +4194,13 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
                 traceback.print_exc()
                 self.report({"ERROR"}, f"Failed to inspect package: {exc}")
                 return {"CANCELLED"}
-            if has_baked:
+            needs_bank_prompt = (
+                not self.skip_bank_prompt
+                and not package_bank.is_path_inside_bank(
+                    self.filepath, package_bank.get_bank_directory(create=False)
+                )
+            )
+            if has_baked or needs_bank_prompt:
                 bpy.ops.wm.y_import_material_baked_choice(
                     "INVOKE_DEFAULT",
                     filepath=self.filepath,
@@ -4167,6 +4209,8 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
                     import_blank_images=self.import_blank_images,
                     rebake_bakeds=self.rebake_bakeds,
                     set_new_decal_position=self.set_new_decal_position,
+                    show_baked_options=has_baked,
+                    show_bank_options=needs_bank_prompt,
                 )
                 return {"FINISHED"}
             resolved_mode = IMPORT_MODE_LAYERS
@@ -4198,10 +4242,106 @@ class YImportMaterialPackage(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+def _bank_folder_items_proxy(self, context):
+    from . import package_bank
+    return package_bank.get_bank_folder_choice_items(self, context)
+
+
+class YImportLayerBankChoice(bpy.types.Operator):
+    bl_idname = "wm.y_import_layer_bank_choice"
+    bl_label = "Import .bmat Layer / Group"
+    bl_description = "Optionally save a copy of this .bmat package to your global asset bank"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
+
+    filepath: StringProperty(options={"HIDDEN"})
+    create_missing_channels: BoolProperty(options={"HIDDEN"}, default=False)
+    import_blank_images: BoolProperty(options={"HIDDEN"}, default=False)
+    rebake_bakeds: BoolProperty(options={"HIDDEN"}, default=False)
+    set_new_decal_position: BoolProperty(options={"HIDDEN"}, default=True)
+
+    save_to_bank: BoolProperty(
+        name="Save Copy to Global Bank",
+        description="Copy this .bmat file into your global asset bank for reuse in other projects",
+        default=False,
+    )
+    bank_folder: EnumProperty(
+        name="Bank Folder",
+        description="Folder inside the global bank where the copy will be saved",
+        items=_bank_folder_items_proxy,
+    )
+    new_bank_folder: StringProperty(
+        name="New Subfolder",
+        description="Subfolder name to create inside the global bank (e.g. Masks or Dirt/EdgeWear)",
+        default="",
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=380)
+
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column(align=True)
+        col.label(text="Save this .bmat file to your Global Asset Bank?", icon="ASSET_MANAGER")
+        col.prop(self, "save_to_bank")
+        if self.save_to_bank:
+            col.prop(self, "bank_folder")
+            from . import package_bank
+            if self.bank_folder == package_bank.FOLDER_NEW:
+                col.prop(self, "new_bank_folder")
+
+    def execute(self, context):
+        node = get_active_ypaint_node()
+        if not node:
+            self.report({"ERROR"}, "No active " + get_addon_title() + " node!")
+            return {"CANCELLED"}
+
+        yp = node.node_tree.yp
+        try:
+            imported_layers, warnings = import_layers_from_package(
+                context=context,
+                yp=yp,
+                filepath=self.filepath,
+                create_missing_channels=self.create_missing_channels,
+                import_blank_images=self.import_blank_images,
+                rebake_bakeds=self.rebake_bakeds,
+                set_new_decal_position=self.set_new_decal_position,
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Import failed: {exc}")
+            return {"CANCELLED"}
+
+        if self.save_to_bank:
+            from . import package_bank
+            try:
+                subfolder = (
+                    self.new_bank_folder
+                    if self.bank_folder == package_bank.FOLDER_NEW
+                    else self.bank_folder
+                )
+                saved_path = package_bank.save_package_to_bank(
+                    self.filepath,
+                    package_bank.get_bank_directory(create=True),
+                    subfolder=subfolder,
+                )
+                try:
+                    package_bank.sync_bank_to_asset_browser(context=context)
+                except Exception:
+                    pass
+                self.report({"INFO"}, f"Saved copy to bank: {saved_path}")
+            except Exception as exc:
+                warnings.append(f"Imported successfully, but failed to save copy to bank: {exc}")
+
+        for msg in warnings:
+            self.report({"WARNING"}, msg)
+        self.report({"INFO"}, f"Imported {len(imported_layers)} layer(s) from {os.path.basename(self.filepath)}")
+        return {"FINISHED"}
+
+
 class YImportMaterialBakedChoice(bpy.types.Operator):
     bl_idname = "wm.y_import_material_baked_choice"
-    bl_label = "Import .ucup Material with Baked Maps"
-    bl_description = "Choose whether to import baked maps, full Ucupaint layers, or both"
+    bl_label = "Import .bmat Material"
+    bl_description = "Choose import options and whether to save a copy to the global asset bank"
     bl_options = {"REGISTER", "UNDO", "INTERNAL"}
 
     filepath: StringProperty(options={"HIDDEN"})
@@ -4210,6 +4350,8 @@ class YImportMaterialBakedChoice(bpy.types.Operator):
     import_blank_images: BoolProperty(options={"HIDDEN"}, default=False)
     rebake_bakeds: BoolProperty(options={"HIDDEN"}, default=False)
     set_new_decal_position: BoolProperty(options={"HIDDEN"}, default=True)
+    show_baked_options: BoolProperty(options={"HIDDEN"}, default=True)
+    show_bank_options: BoolProperty(options={"HIDDEN"}, default=False)
 
     import_mode: EnumProperty(
         name="Import Option",
@@ -4221,18 +4363,47 @@ class YImportMaterialBakedChoice(bpy.types.Operator):
         default="BOTH",
     )
 
+    save_to_bank: BoolProperty(
+        name="Save Copy to Global Bank",
+        description="Copy this .bmat file into your global asset bank for reuse in other projects",
+        default=False,
+    )
+    bank_folder: EnumProperty(
+        name="Bank Folder",
+        description="Folder inside the global bank where the copy will be saved",
+        items=_bank_folder_items_proxy,
+    )
+    new_bank_folder: StringProperty(
+        name="New Subfolder",
+        description="Subfolder name to create inside the global bank (e.g. Metals or Metals/Painted)",
+        default="",
+    )
+
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=380)
 
     def draw(self, context):
         layout = self.layout
-        col = layout.column(align=True)
-        col.label(text="This .ucup material contains baked maps.", icon="INFO")
-        col.label(text="How would you like to import it?")
-        layout.separator()
-        layout.prop(self, "import_mode", expand=True)
+        if self.show_baked_options:
+            col = layout.column(align=True)
+            col.label(text="This .bmat material contains baked maps.", icon="INFO")
+            col.label(text="How would you like to import it?")
+            layout.prop(self, "import_mode", expand=True)
+
+        if self.show_bank_options:
+            if self.show_baked_options:
+                layout.separator()
+            box = layout.box()
+            box.label(text="Global Asset Bank", icon="ASSET_MANAGER")
+            box.prop(self, "save_to_bank")
+            if self.save_to_bank:
+                box.prop(self, "bank_folder")
+                from . import package_bank
+                if self.bank_folder == package_bank.FOLDER_NEW:
+                    box.prop(self, "new_bank_folder")
 
     def execute(self, context):
+        resolved_mode = self.import_mode if self.show_baked_options else IMPORT_MODE_LAYERS
         try:
             mat, _yp_node, warnings = import_material_from_package(
                 context=context,
@@ -4242,12 +4413,33 @@ class YImportMaterialBakedChoice(bpy.types.Operator):
                 import_blank_images=self.import_blank_images,
                 rebake_bakeds=self.rebake_bakeds,
                 set_new_decal_position=self.set_new_decal_position,
-                import_mode=self.import_mode,
+                import_mode=resolved_mode,
             )
         except Exception as exc:
             traceback.print_exc()
             self.report({"ERROR"}, f"Material import failed: {exc}")
             return {"CANCELLED"}
+
+        if self.show_bank_options and self.save_to_bank:
+            from . import package_bank
+            try:
+                subfolder = (
+                    self.new_bank_folder
+                    if self.bank_folder == package_bank.FOLDER_NEW
+                    else self.bank_folder
+                )
+                saved_path = package_bank.save_package_to_bank(
+                    self.filepath,
+                    package_bank.get_bank_directory(create=True),
+                    subfolder=subfolder,
+                )
+                try:
+                    package_bank.sync_bank_to_asset_browser(context=context)
+                except Exception:
+                    pass
+                self.report({"INFO"}, f"Saved copy to bank: {saved_path}")
+            except Exception as exc:
+                warnings.append(f"Imported successfully, but failed to save copy to bank: {exc}")
 
         for msg in warnings:
             self.report({"WARNING"}, msg)
@@ -4261,6 +4453,7 @@ class YImportMaterialBakedChoice(bpy.types.Operator):
 classes = (
     YExportLayerPackage,
     YImportLayerPackage,
+    YImportLayerBankChoice,
     YExportMaterialPackage,
     YImportMaterialPackage,
     YImportMaterialBakedChoice,

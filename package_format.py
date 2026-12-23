@@ -1,4 +1,4 @@
-"""Pure-Python `.ucup` package container, validation, tree, and channel helpers.
+"""Pure-Python `.bmat` package container, validation, tree, and channel helpers.
 
 This module intentionally has zero `bpy` imports so it can be unit-tested
 outside Blender and reused by external tooling.
@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 FORMAT_VERSION = "1.0.0"
 SUPPORTED_MAJOR_VERSION = 1
-PACKAGE_EXTENSION = ".ucup"
+PACKAGE_EXTENSION = ".bmat"
 
 PACKAGE_KIND_LAYER_GROUP = "layer_group"
 PACKAGE_KIND_MATERIAL = "material"
@@ -188,7 +188,7 @@ def validate_archive_member_path(member_path: str) -> str:
 
 
 def validate_manifest(manifest: Any) -> None:
-    """Validate a `.ucup` manifest dictionary."""
+    """Validate a `.bmat` manifest dictionary."""
     if not isinstance(manifest, dict):
         raise ValueError("manifest.json must contain a JSON object")
 
@@ -355,7 +355,7 @@ def build_manifest(
     dependencies: Optional[Dict[str, Any]] = None,
     has_baked_maps: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Construct a validated manifest dict for a `.ucup` package."""
+    """Construct a validated manifest dict for a `.bmat` package."""
     manifest: Dict[str, Any] = {
         "format_version": FORMAT_VERSION,
         "kind": kind,
@@ -384,7 +384,7 @@ def write_package_zip(
     file_paths: Optional[Dict[str, str]] = None,
     preview_bytes: Optional[bytes] = None,
 ) -> None:
-    """Write a `.ucup` ZIP archive safely."""
+    """Write a `.bmat` ZIP archive safely."""
     validate_manifest(manifest)
     entry_path = validate_archive_member_path(manifest.get("entry", DEFAULT_ENTRY_FILENAME))
 
@@ -425,7 +425,7 @@ def write_package_zip(
 
 
 def inspect_package_manifest(filepath: str) -> Dict[str, Any]:
-    """Read and validate only `manifest.json` from a `.ucup` archive."""
+    """Read and validate only `manifest.json` from a `.bmat` archive."""
     with zipfile.ZipFile(filepath, mode="r") as zf:
         try:
             raw_manifest = zf.read(MANIFEST_FILENAME)
@@ -438,7 +438,7 @@ def inspect_package_manifest(filepath: str) -> Dict[str, Any]:
 
 
 def read_package_preview(filepath: str) -> Optional[bytes]:
-    """Read raw preview image bytes from a `.ucup` archive if present."""
+    """Read raw preview image bytes from a `.bmat` archive if present."""
     with zipfile.ZipFile(filepath, mode="r") as zf:
         try:
             raw_manifest = zf.read(MANIFEST_FILENAME)
@@ -461,7 +461,7 @@ def read_package_preview(filepath: str) -> Optional[bytes]:
 
 
 def package_has_baked_maps(filepath: str) -> bool:
-    """Return True if a `.ucup` package contains baked channel maps."""
+    """Return True if a `.bmat` package contains baked channel maps."""
     with zipfile.ZipFile(filepath, mode="r") as zf:
         members_by_safe: Dict[str, zipfile.ZipInfo] = {}
         for info in zf.infolist():
@@ -491,7 +491,7 @@ def read_package_zip(
     filepath: str,
     extract_assets_dir: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]:
-    """Read a `.ucup` ZIP archive and optionally extract asset/generator files.
+    """Read a `.bmat` ZIP archive and optionally extract asset/generator files.
 
     Returns `(manifest, data, extracted_files)` where `extracted_files` maps
     normalized archive relative paths to extracted absolute disk paths.

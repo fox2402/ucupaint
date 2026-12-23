@@ -1,4 +1,4 @@
-"""Pure-Python `.ucup` reader & Unreal Engine 5 one-click material importer.
+"""Pure-Python `.bmat` reader & Unreal Engine 5 one-click material importer.
 
 The module is split into two layers:
   1. Pure-Python extraction & import-planning helpers (testable outside UE5).
@@ -22,7 +22,7 @@ ALLOWED_BAKED_PREFIX = "baked/"
 
 _INVALID_ASSET_CHARS_RE = re.compile(r"[^A-Za-z0-9_]+")
 
-# Mapping from standardized `.ucup` PBR channel roles to UE5 MaterialProperty names.
+# Mapping from standardized `.bmat` PBR channel roles to UE5 MaterialProperty names.
 _ROLE_TO_UE_PIN = {
     "BASE_COLOR": "MP_BASE_COLOR",
     "METALLIC": "MP_METALLIC",
@@ -46,7 +46,7 @@ _ROLE_TO_MASTER_PARAM = {
 
 
 # ---------------------------------------------------------------------------
-# Layer 1: Pure-Python `.ucup` parsing & UE5 import planning
+# Layer 1: Pure-Python `.bmat` parsing & UE5 import planning
 # ---------------------------------------------------------------------------
 
 def validate_archive_member_path(member_path: str) -> str:
@@ -179,15 +179,15 @@ def build_ue_import_plan(
     data: Dict[str, Any],
     extracted_files: Dict[str, str],
 ) -> Dict[str, Any]:
-    """Build a pure-Python UE5 import plan from a parsed `.ucup` material package."""
+    """Build a pure-Python UE5 import plan from a parsed `.bmat` material package."""
     kind = manifest.get("kind")
     if kind != "material":
-        raise ValueError(f"Expected a 'material' .ucup package, got kind={kind!r}.")
+        raise ValueError(f"Expected a 'material' .bmat package, got kind={kind!r}.")
 
     baked_maps = data.get("baked_maps") or []
     if not baked_maps:
         raise ValueError(
-            "This .ucup material does not contain baked maps. "
+            "This .bmat material does not contain baked maps. "
             "Bake the Ucupaint node in Blender and export with 'Include Baked Maps' enabled."
         )
 
@@ -324,7 +324,7 @@ def build_ue_import_plan(
 
 
 def extract_ucup_for_ue(ucup_path: str, extract_dir: str) -> Dict[str, Any]:
-    """Safely extract `baked/*` maps from a `.ucup` archive and build a UE5 import plan."""
+    """Safely extract `baked/*` maps from a `.bmat` archive and build a UE5 import plan."""
     if not os.path.isfile(ucup_path):
         raise FileNotFoundError(f"Package file not found: {ucup_path}")
 
@@ -347,7 +347,7 @@ def extract_ucup_for_ue(ucup_path: str, extract_dir: str) -> Dict[str, Any]:
         major = _parse_major_version(manifest.get("format_version", ""))
         if major != SUPPORTED_MAJOR_VERSION:
             raise ValueError(
-                f"Unsupported .ucup format_version {manifest.get('format_version')!r} "
+                f"Unsupported .bmat format_version {manifest.get('format_version')!r} "
                 f"(supported major: {SUPPORTED_MAJOR_VERSION})."
             )
 
@@ -382,7 +382,7 @@ def extract_ucup_for_ue(ucup_path: str, extract_dir: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def pick_ucup_file() -> Optional[str]:
-    """Open a native OS file picker for selecting a `.ucup` material package."""
+    """Open a native OS file picker for selecting a `.bmat` material package."""
     import tkinter as tk
     from tkinter import filedialog
 
@@ -394,8 +394,8 @@ def pick_ucup_file() -> Optional[str]:
         pass
     try:
         path = filedialog.askopenfilename(
-            title="Import Ucupaint Material (.ucup)",
-            filetypes=[("Ucupaint Packages", "*.ucup"), ("All Files", "*.*")],
+            title="Import Ucupaint Material (.bmat)",
+            filetypes=[("Ucupaint Packages", "*.bmat"), ("All Files", "*.*")],
         )
         return path or None
     finally:
@@ -590,7 +590,7 @@ def import_ucup_material(
     dest_folder: Optional[str] = None,
     master_material_path: Optional[str] = None,
 ) -> Any:
-    """One-shot entry point: extract `.ucup`, import baked textures, and build a UE5 material."""
+    """One-shot entry point: extract `.bmat`, import baked textures, and build a UE5 material."""
     import unreal
 
     if not dest_folder:
@@ -615,7 +615,7 @@ def import_ucup_material(
 
 
 def import_ucup_material_dialog(dest_folder: Optional[str] = None) -> Any:
-    """Prompt the user for a `.ucup` file and import it into `dest_folder`."""
+    """Prompt the user for a `.bmat` file and import it into `dest_folder`."""
     import unreal
 
     ucup_path = pick_ucup_file()
@@ -629,5 +629,5 @@ def import_ucup_material_dialog(dest_folder: Optional[str] = None) -> Any:
 
 
 def import_ucup_material_dialog_from_selection() -> Any:
-    """Prompt the user for a `.ucup` file and import it into the selected Content Browser folder."""
+    """Prompt the user for a `.bmat` file and import it into the selected Content Browser folder."""
     return import_ucup_material_dialog(dest_folder=get_selected_content_browser_folder())

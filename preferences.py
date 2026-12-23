@@ -33,6 +33,11 @@ def update_default_bake_device(self, context):
             yp = tree.yp
             yp.bake_target_global_settings.bake_device = self.default_bake_device
 
+def update_package_bank_dir(self, context):
+    from . import package_bank
+    package_bank.clear_bank_previews()
+    package_bank.invalidate_bank_cache()
+
 class YPaintPreferences(AddonPreferences):
     # this must match the addon name, use '__package__'
     # when defining this in a submodule of a python package.
@@ -194,6 +199,14 @@ class YPaintPreferences(AddonPreferences):
         default = False
     )
 
+    package_bank_dir : StringProperty(
+        name = 'Asset Bank Folder',
+        description = 'Global folder storing reusable .bmat packages (supports subfolders). Leave empty to use the default user folder',
+        subtype = 'DIR_PATH',
+        default = '',
+        update = update_package_bank_dir
+    )
+
     def draw(self, context):
         if is_bl_newer_than(2, 80):
             self.layout.prop(self, 'default_bake_device')
@@ -229,6 +242,15 @@ class YPaintPreferences(AddonPreferences):
         if self.developer_mode:
             box = self.layout.box()
             box.prop(self, 'layer_list_mode')
+
+        from . import package_bank
+        bank_box = self.layout.box()
+        bank_box.label(text='Asset Bank (.bmat)', icon='ASSET_MANAGER')
+        bank_box.prop(self, 'package_bank_dir')
+        row = bank_box.row(align=True)
+        row.label(text='Active folder: ' + package_bank.get_bank_directory(create=False), icon='FILE_FOLDER')
+        row.operator('wm.y_open_package_bank_folder', text='Open Bank Folder', icon='FOLDER_REDIRECT').use_active_subfolder = False
+        row.operator('wm.y_sync_package_bank_asset_browser', text='Sync Asset Browser', icon='ASSET_MANAGER')
 
         # Extra module preferences UI
         extra_module_paths = ('.credits_ui', '.addon_updater_preferences')

@@ -116,7 +116,7 @@ class TestUE5ImporterPlugin(unittest.TestCase):
 
     def test_extract_plan_opengl_normal_and_blend_masked(self):
         with tempfile.TemporaryDirectory() as tmp:
-            pkg = os.path.join(tmp, "steel.ucup")
+            pkg = os.path.join(tmp, "steel.bmat")
             out = os.path.join(tmp, "out")
             self._write_synthetic_ucup(pkg, normal_convention="OPENGL", blend_method="CLIP", use_backface_culling=False)
 
@@ -146,7 +146,7 @@ class TestUE5ImporterPlugin(unittest.TestCase):
 
     def test_extract_plan_directx_normal_and_translucent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            pkg = os.path.join(tmp, "glass.ucup")
+            pkg = os.path.join(tmp, "glass.bmat")
             out = os.path.join(tmp, "out")
             self._write_synthetic_ucup(pkg, normal_convention="DIRECTX", blend_method="BLEND", use_backface_culling=True)
 
@@ -161,12 +161,12 @@ class TestUE5ImporterPlugin(unittest.TestCase):
 
     def test_rejects_missing_baked_maps_and_zip_slip(self):
         with tempfile.TemporaryDirectory() as tmp:
-            no_baked = os.path.join(tmp, "no_baked.ucup")
+            no_baked = os.path.join(tmp, "no_baked.bmat")
             self._write_synthetic_ucup(no_baked, include_baked=False)
             with self.assertRaises(ValueError):
                 uei.extract_ucup_for_ue(no_baked, os.path.join(tmp, "out1"))
 
-            evil = os.path.join(tmp, "evil.ucup")
+            evil = os.path.join(tmp, "evil.bmat")
             self._write_synthetic_ucup(evil, extra_members={"baked/../../escape.txt": b"boom"})
             with self.assertRaises(ValueError):
                 uei.extract_ucup_for_ue(evil, os.path.join(tmp, "out2"))

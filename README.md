@@ -3,7 +3,7 @@ Fork of https://github.com/ucupumar/ucupaint, mainly aimed at adding import/expo
 
 
 ### Documentation & Demo
-The exported format (.ucup file) is described in the ucup_format.md [file](ucup_format.md)
+The exported format (.bmat file) is described in the bmat_format.md [file](bmat_format.md)
 
 ### Discord Server
 You can join [Ucupaint Discord](https://discord.gg/BdNfGGzQHh) to ask or discuss things related to Ucupaint  

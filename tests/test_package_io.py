@@ -73,7 +73,7 @@ class TestPackageIORoundTrip(unittest.TestCase):
         curve_node.mapping.update()
 
         expected_order = [m.type for m in layer.modifiers]
-        pkg_path = os.path.join(self.tmp_dir, "solid_mods.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "solid_mods.bmat")
         package_io.export_layers_to_package(self.yp, pkg_path, layer_name=layer.name)
 
         imported, warnings = package_io.import_layers_from_package(bpy.context, self.yp, pkg_path)
@@ -102,7 +102,7 @@ class TestPackageIORoundTrip(unittest.TestCase):
                 layer.channels[idx].enable_transition_bump = True
 
         mask = mask_common.add_new_mask(layer, "Noise Mask", "NOISE", "Object", "UVMap")
-        pkg_path = os.path.join(self.tmp_dir, "img_mask.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "img_mask.bmat")
         package_io.export_layers_to_package(self.yp, pkg_path, layer_name=layer.name)
 
         imported, _warnings = package_io.import_layers_from_package(bpy.context, self.yp, pkg_path)
@@ -119,7 +119,7 @@ class TestPackageIORoundTrip(unittest.TestCase):
         bpy.ops.wm.y_new_layer(name="Inner Group", type="GROUP", uv_map="UVMap")
         bpy.ops.wm.y_new_layer(name="Leaf Color", type="COLOR", uv_map="UVMap")
 
-        pkg_path = os.path.join(self.tmp_dir, "nested.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "nested.bmat")
         package_io.export_layers_to_package(self.yp, pkg_path, layer_name="Outer Group")
 
         imported, _warnings = package_io.import_layers_from_package(bpy.context, self.yp, pkg_path)
@@ -144,7 +144,7 @@ class TestPackageIORoundTrip(unittest.TestCase):
         c_idx = [i for i, c in enumerate(self.yp.channels) if c.name == custom_ch.name][0]
         layer.channels[c_idx].enable = True
 
-        pkg_path = os.path.join(self.tmp_dir, "custom_ch.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "custom_ch.bmat")
         package_io.export_layers_to_package(self.yp, pkg_path, layer_name=layer.name)
 
         # Remove custom channel to simulate importing into a node lacking it.
@@ -259,7 +259,7 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
         layer = yp.layers[0]
         mask_common.add_new_mask(layer, "Wear Mask", "NOISE", "Object", "UVMap")
 
-        pkg_path = os.path.join(self.tmp_dir, "principled_full.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "principled_full.bmat")
         out_path, manifest, warnings = package_io.export_material_to_package(
             mat=mat,
             yp_node=yp_node,
@@ -351,7 +351,7 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
         self.assertIsNotNone(height_ch)
         height_ch.use_height_as_bump = False
 
-        pkg_path = os.path.join(self.tmp_dir, "diffuse_disp.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "diffuse_disp.bmat")
         package_io.export_material_to_package(
             mat=mat,
             yp_node=yp_node,
@@ -387,7 +387,7 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
         yp = yp_node.node_tree.yp
         self.assertEqual(len(yp.layers), 0)
 
-        empty_pkg = os.path.join(self.tmp_dir, "empty_mat.ucup")
+        empty_pkg = os.path.join(self.tmp_dir, "empty_mat.bmat")
         package_io.export_material_to_package(
             mat=mat,
             yp_node=yp_node,
@@ -405,13 +405,13 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
 
         # Layer group package must be rejected by import_material_from_package.
         bpy.ops.wm.y_new_layer(name="Interop Layer", type="COLOR", uv_map="UVMap")
-        lg_pkg = os.path.join(self.tmp_dir, "only_layer.ucup")
+        lg_pkg = os.path.join(self.tmp_dir, "only_layer.bmat")
         package_io.export_layers_to_package(yp, lg_pkg, layer_name="Interop Layer")
         with self.assertRaises(ValueError):
             package_io.import_material_from_package(context=bpy.context, filepath=lg_pkg)
 
         # Material package with layers can still be imported as layers into an existing yp node.
-        mat_with_layer_pkg = os.path.join(self.tmp_dir, "mat_with_layer.ucup")
+        mat_with_layer_pkg = os.path.join(self.tmp_dir, "mat_with_layer.bmat")
         package_io.export_material_to_package(
             mat=mat,
             yp_node=yp_node,
@@ -431,7 +431,7 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
         mat = bpy.context.object.active_material
         yp_node = self._find_yp_node(mat)
 
-        pkg_path = os.path.join(self.tmp_dir, "assign_mat.ucup")
+        pkg_path = os.path.join(self.tmp_dir, "assign_mat.bmat")
         package_io.export_material_to_package(
             mat=mat,
             yp_node=yp_node,
@@ -500,7 +500,7 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
 
         try:
             # 1. Export with baked maps enabled.
-            pkg_baked = os.path.join(self.tmp_dir, "with_baked.ucup")
+            pkg_baked = os.path.join(self.tmp_dir, "with_baked.bmat")
             out_path, manifest, _warnings = package_io.export_material_to_package(
                 mat=mat,
                 yp_node=yp_node,
@@ -518,7 +518,7 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
             self.assertEqual(norm_entries[0]["normal_convention"], "DIRECTX")
 
             # 2. Export with baked maps disabled.
-            pkg_no_baked = os.path.join(self.tmp_dir, "no_baked.ucup")
+            pkg_no_baked = os.path.join(self.tmp_dir, "no_baked.bmat")
             out_no, manifest_no, _w_no = package_io.export_material_to_package(
                 mat=mat,
                 yp_node=yp_node,
@@ -597,6 +597,189 @@ class TestMaterialPackageRoundTrip(unittest.TestCase):
                         bpy.data.images.remove(img, do_unlink=True)
                 except Exception:
                     pass
+
+
+@unittest.skipUnless(HAS_BPY, "Requires Blender bpy")
+class TestPackageBankBlenderIntegration(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.bank_dir = os.path.join(self._tmp.name, "bank")
+        os.makedirs(self.bank_dir, exist_ok=True)
+        prefs = _import_submodule("common").get_user_preferences()
+        self._orig_bank_dir = prefs.package_bank_dir
+        prefs.package_bank_dir = self.bank_dir
+        _import_submodule("package_bank").invalidate_bank_cache()
+
+    def tearDown(self):
+        prefs = _import_submodule("common").get_user_preferences()
+        prefs.package_bank_dir = self._orig_bank_dir
+        pb = _import_submodule("package_bank")
+        pb.clear_bank_previews()
+        pb.invalidate_bank_cache()
+        try:
+            if _get_active_yp() is not None:
+                bpy.ops.wm.y_remove_yp_node()
+        except Exception:
+            pass
+        self._tmp.cleanup()
+
+    def test_bank_preview_enums_and_operators_registered(self):
+        pb = _import_submodule("package_bank")
+        pio = _import_submodule("package_io")
+
+        # Verify all expected operators are registered.
+        for op_name in (
+            "y_refresh_package_bank",
+            "y_open_package_bank_folder",
+            "y_create_package_bank_folder",
+            "y_delete_package_bank_asset",
+            "y_import_package_bank_asset",
+            "y_save_material_to_bank",
+            "y_save_layer_to_bank",
+            "y_import_layer_bank_choice",
+            "y_import_material_baked_choice",
+        ):
+            self.assertTrue(hasattr(bpy.ops.wm, op_name), f"Missing operator bpy.ops.wm.{op_name}")
+
+        # Export a material with preview into a subfolder of the configured bank.
+        bpy.ops.wm.y_quick_ypaint_node_setup(type="BSDF_PRINCIPLED")
+        mat = bpy.context.object.active_material
+        yp_node = next(n for n in mat.node_tree.nodes if n.type == "GROUP" and n.node_tree.yp.is_ypaint_node)
+
+        metals_dir = os.path.join(self.bank_dir, "Metals")
+        os.makedirs(metals_dir, exist_ok=True)
+        bank_pkg = os.path.join(metals_dir, "steel.bmat")
+        out_path, manifest, _w = pio.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=bank_pkg,
+            package_name="Bank Steel",
+            include_preview=True,
+            include_baked_maps=False,
+        )
+        self.assertTrue(os.path.isfile(out_path))
+        self.assertEqual(manifest.get("preview"), "preview.png")
+
+        external_pkg = os.path.join(self._tmp.name, "external.bmat")
+        self.assertTrue(pb.is_path_inside_bank(out_path, pb.get_bank_directory()))
+        self.assertFalse(pb.is_path_inside_bank(external_pkg, pb.get_bank_directory()))
+
+        entries = pb.scan_bank_entries(self.bank_dir, cache_dir=pb.get_thumbnail_cache_dir(self.bank_dir), force_refresh=True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["name"], "Bank Steel")
+        self.assertEqual(entries[0]["folder"], "Metals")
+        self.assertTrue(entries[0]["preview_path"] and os.path.isfile(entries[0]["preview_path"]))
+
+        icon_id = pb.load_bank_preview_icon(entries[0]["preview_path"], "material")
+        self.assertIsInstance(icon_id, int)
+        # In headless --background mode, Blender returns 0 for preview icon IDs.
+        if bpy.app.background:
+            self.assertGreaterEqual(icon_id, 0)
+        else:
+            self.assertGreater(icon_id, 0)
+
+        # Populate dynamic EnumProperty items used by template_icon_view and folder picker.
+        bank_ui = bpy.context.window_manager.yp_bank
+        bank_ui.kind_filter = "ALL"
+        bank_ui.folder_filter = "Metals"
+        self.assertEqual(bank_ui.active_asset, entries[0]["id"])
+        selected = pb.get_selected_bank_entry(bpy.context)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected["name"], "Bank Steel")
+
+        # Verify panels are registered.
+        self.assertTrue(hasattr(bpy.types, "VIEW3D_PT_YPaint_package_bank_ui"))
+        self.assertTrue(hasattr(bpy.types, "NODE_PT_YPaint_package_bank_ui"))
+
+    def test_sync_bank_to_asset_browser_creates_proxy_blend_and_catalogs(self):
+        pb = _import_submodule("package_bank")
+        pio = _import_submodule("package_io")
+
+        # Verify Asset Browser bridge operators are registered.
+        for op_name in (
+            "y_sync_package_bank_asset_browser",
+            "y_open_bank_asset_browser",
+            "y_hydrate_ucup_proxy_material",
+        ):
+            self.assertTrue(hasattr(bpy.ops.wm, op_name), f"Missing operator bpy.ops.wm.{op_name}")
+
+        bpy.ops.wm.y_quick_ypaint_node_setup(type="BSDF_PRINCIPLED")
+        mat = bpy.context.object.active_material
+        yp_node = next(n for n in mat.node_tree.nodes if n.type == "GROUP" and n.node_tree.yp.is_ypaint_node)
+        bpy.ops.wm.y_new_layer(name="Dirt Layer", type="COLOR", uv_map="UVMap")
+
+        metals_dir = os.path.join(self.bank_dir, "Metals")
+        os.makedirs(metals_dir, exist_ok=True)
+        pio.export_material_to_package(
+            mat=mat,
+            yp_node=yp_node,
+            filepath=os.path.join(metals_dir, "steel.bmat"),
+            package_name="Bridge Steel",
+            author="Tester",
+            tags=["metal"],
+            include_preview=True,
+            include_baked_maps=False,
+        )
+        pio.export_layers_to_package(
+            yp=yp_node.node_tree.yp,
+            filepath=os.path.join(self.bank_dir, "dirt.bmat"),
+            layer_name="Dirt Layer",
+            package_name="Bridge Dirt",
+        )
+
+        before_mats = set(bpy.data.materials.keys())
+        before_ngs = set(bpy.data.node_groups.keys())
+
+        result = pb.sync_bank_to_asset_browser(
+            context=bpy.context,
+            bank_dir=self.bank_dir,
+            ensure_library=False,
+        )
+        self.assertEqual(result["count"], 2)
+        self.assertTrue(os.path.isfile(result["blend_path"]))
+        self.assertTrue(os.path.isfile(result["catalog_path"]))
+
+        # Ensure zero temporary proxy datablocks leaked into the active blend file.
+        self.assertEqual(set(bpy.data.materials.keys()), before_mats)
+        self.assertEqual(set(bpy.data.node_groups.keys()), before_ngs)
+
+        # Verify index maps back to .bmat files.
+        index_data = pb.read_asset_browser_index(self.bank_dir)
+        self.assertIn("Bridge Steel", index_data)
+        self.assertEqual(index_data["Bridge Steel"]["relpath"], "Metals/steel.bmat")
+        self.assertIn("Bridge Dirt", index_data)
+        self.assertEqual(index_data["Bridge Dirt"]["kind"], "layer_group")
+
+        # Load proxy blend datablocks back and verify asset_data + custom properties.
+        expected_mat_cat = pb.catalog_uuid_for_path("Materials/Metals")
+        expected_layer_cat = pb.catalog_uuid_for_path("Layers")
+        loaded_mat = None
+        loaded_ng = None
+        try:
+            with bpy.data.libraries.load(result["blend_path"], link=False) as (data_from, data_to):
+                self.assertIn("Bridge Steel", data_from.materials)
+                self.assertIn("Bridge Dirt", data_from.node_groups)
+                data_to.materials = ["Bridge Steel"]
+                data_to.node_groups = ["Bridge Dirt"]
+
+            loaded_mat = data_to.materials[0]
+            loaded_ng = data_to.node_groups[0]
+            self.assertIsNotNone(loaded_mat.asset_data)
+            self.assertEqual(loaded_mat.asset_data.catalog_id, expected_mat_cat)
+            self.assertEqual(loaded_mat.get("ucup_relpath"), "Metals/steel.bmat")
+            self.assertEqual(
+                os.path.realpath(pb.resolve_proxy_material_ucup_path(loaded_mat)),
+                os.path.realpath(os.path.join(metals_dir, "steel.bmat")),
+            )
+
+            self.assertIsNotNone(loaded_ng.asset_data)
+            self.assertEqual(loaded_ng.asset_data.catalog_id, expected_layer_cat)
+            self.assertEqual(loaded_ng.get("ucup_relpath"), "dirt.bmat")
+        finally:
+            if loaded_mat is not None and loaded_mat.name in bpy.data.materials:
+                bpy.data.materials.remove(loaded_mat, do_unlink=True)
+            if loaded_ng is not None and loaded_ng.name in bpy.data.node_groups:
+                bpy.data.node_groups.remove(loaded_ng, do_unlink=True)
 
 
 if __name__ == "__main__":
